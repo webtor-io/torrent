@@ -64,7 +64,7 @@ func TestPeerMessageIndexBounds(t *testing.T) {
 		}, "proof layers not supported"},
 		{"HashesIndex", func(root [32]byte) pp.Message {
 			return pp.Message{Type: pp.Hashes, PiecesRoot: root, Index: math.MaxUint32}
-		}, "bad hashes index 4294967295"},
+		}, "hash index 4294967295 is past file piece count"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cl := newTestingClient(t)
@@ -75,6 +75,8 @@ func TestPeerMessageIndexBounds(t *testing.T) {
 			c.LocalLtepProtocolMap = &cl.defaultLocalLtepProtocolMap
 			msg := tc.msg((*c.t.files)[0].piecesRoot.Unwrap())
 			c.r = bytes.NewReader(msg.MustMarshalBinary())
+			// Hashes are only accepted if we asked for them.
+			c.sentHashRequests = map[hashRequest]struct{}{hashRequestFromMessage(msg): {}}
 			cl.lock()
 			defer cl.unlock()
 			require.ErrorContains(t, c.mainReadLoop(), tc.err)

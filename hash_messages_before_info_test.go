@@ -15,7 +15,7 @@ func TestHashMessagesBeforeInfo(t *testing.T) {
 		err string
 	}{
 		{pp.Message{Type: pp.HashRequest, Length: 1}, "torrent has no v2 metadata"},
-		{pp.Message{Type: pp.Hashes, Length: 1, Hashes: make([][32]byte, 1)}, "no file for pieces root .*"},
+		{pp.Message{Type: pp.Hashes, Length: 1, Hashes: make([][32]byte, 1)}, "received unsolicited hashes message.*"},
 	} {
 		t.Run(tc.msg.Type.String(), func(t *testing.T) {
 			cl := newTestingClient(t)
