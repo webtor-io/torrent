@@ -1,10 +1,13 @@
 package torrent
 
 import (
+	"fmt"
+
 	"github.com/anacrolix/log"
 
 	"github.com/RoaringBitmap/roaring"
 	g "github.com/anacrolix/generics"
+	"github.com/anacrolix/torrent/internal/check"
 	requestStrategy "github.com/anacrolix/torrent/internal/request-strategy"
 )
 
@@ -91,10 +94,30 @@ func (t *Torrent) getPieceRequestOrder() *requestStrategy.PieceRequestOrder {
 	return t.cl.pieceRequestOrder[t.clientPieceRequestOrderKey()].pieces
 }
 
+// Reports pending pieces that aren't the pieces wanted from the piece request order. It walks the
+// request order of every torrent in the client, and needData calls it under the client lock for each
+// piece while the info is being set, so it only runs with check.Enabled.
 func (t *Torrent) checkPendingPiecesMatchesRequestOrder() {
+	if !check.Enabled {
+		return
+	}
+	if mismatch := t.pendingPiecesRequestOrderMismatch(); mismatch != "" {
+		// The request order is still being reconciled with _pendingPieces right after metadata
+		// arrives over the extension protocol. Panicking here would kill a live request for a
+		// mismatch that is transient, so report instead.
+		t.logger.Levelf(log.Warning, "%v", mismatch)
+	}
+}
+
+func (t *Torrent) pendingPiecesRequestOrderMismatch() string {
+	pro := t.getPieceRequestOrder()
+	if pro == nil {
+		// Not set up yet: v2 piece layers are applied while the info is still being set.
+		return ""
+	}
 	short := *t.canonicalShortInfohash()
 	var proBitmap roaring.Bitmap
-	for item := range t.getPieceRequestOrder().Iter() {
+	for item := range pro.Iter() {
 		if item.Key.InfoHash.Value() != short {
 			continue
 		}
@@ -106,20 +129,18 @@ func (t *Torrent) checkPendingPiecesMatchesRequestOrder() {
 		}
 		proBitmap.Add(uint32(item.Key.Index))
 	}
-	if !proBitmap.Equals(&t._pendingPieces) {
-		intersection := roaring.And(&proBitmap, &t._pendingPieces)
-		exclPro := roaring.AndNot(&proBitmap, intersection)
-		exclPending := roaring.AndNot(&t._pendingPieces, intersection)
-		// This is a debug invariant reached from needData, which sits on the hot
-		// path (needData <- wantPeers <- openNewConns) and is called right after
-		// metadata arrives over the extension protocol, while the request order
-		// is still being reconciled with _pendingPieces. Panicking there kills a
-		// live request for a mismatch that is transient, so report instead.
-		t.logger.Levelf(
-			log.Warning,
-			"piece request order has %v and pending pieces has %v",
-			exclPro.String(),
-			exclPending.String(),
-		)
+	// Pieces without a hash stay pending so their v2 hashes are fetched, but can't be requested.
+	pending := t._pendingPieces.Clone()
+	t._pendingPieces.Iterate(func(i uint32) bool {
+		if !t.piece(int(i)).haveHash() {
+			pending.Remove(i)
+		}
+		return true
+	})
+	if proBitmap.Equals(pending) {
+		return ""
 	}
+	intersection := roaring.And(&proBitmap, pending)
+	return fmt.Sprintf("piece request order has %v and pending pieces has %v",
+		roaring.AndNot(&proBitmap, intersection), roaring.AndNot(pending, intersection))
 }
