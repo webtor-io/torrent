@@ -372,3 +372,15 @@ func TestHolepunchConnectRespectsHalfOpenLimit(t *testing.T) {
 	}
 	qt.Check(t, qt.Equals(len(tt.halfOpen), 2))
 }
+
+// Peers choose their reserved bytes freely, and each distinct value was a new expvar key.
+func TestReservedBytesExpvarBounded(t *testing.T) {
+	var m boundedExpvarMap
+	for i := range maxBoundedExpvarMapKeys + 10 {
+		m.addSafeKey(fmt.Sprintf("%016x", i))
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	qt.Check(t, qt.Equals(len(m.keys), maxBoundedExpvarMapKeys))
+	qt.Check(t, qt.Equals(m.Get("other").String(), "10"))
+}
