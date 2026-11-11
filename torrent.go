@@ -424,6 +424,11 @@ func (t *Torrent) metadataSize() int {
 
 func (t *Torrent) makePieces() {
 	t.pieces = make([]Piece, t.info.NumPieces())
+	files := *t.files
+	// Piece offsets and file offsets both increase, so a piece's first and end files are never before
+	// the previous piece's: carry the indexes forward instead of rescanning from the first file every
+	// time, which is O(pieces * files).
+	beginFile, endFile := 0, 0
 	for i := range t.pieces {
 		piece := &t.pieces[i]
 		piece.t = t
@@ -433,10 +438,8 @@ func (t *Torrent) makePieces() {
 			piece.hash = (*metainfo.Hash)(unsafe.Pointer(
 				unsafe.SliceData(t.info.Pieces[i*sha1.Size : (i+1)*sha1.Size])))
 		}
-		files := *t.files
-		// TODO: This can be done more efficiently by retaining a file iterator between loops.
-		beginFile := pieceFirstFileIndex(piece.torrentBeginOffset(), files)
-		endFile := pieceEndFileIndex(piece.torrentEndOffset(), files)
+		beginFile = pieceFirstFileIndex(piece.torrentBeginOffset(), files, beginFile)
+		endFile = pieceEndFileIndex(piece.torrentEndOffset(), files, endFile)
 		piece.beginFile = beginFile
 		piece.endFile = endFile
 	}
@@ -502,11 +505,12 @@ func (t *Torrent) AddPieceLayers(layers map[string]string) (errs []error) {
 	return t.addPieceLayersLocked(layers)
 }
 
-// Returns the index of the first file containing the piece. files must be
-// ordered by offset.
-func pieceFirstFileIndex(pieceOffset int64, files []*File) int {
-	for i, f := range files {
-		if f.offset+f.length > pieceOffset {
+// Returns the index of the first file containing the piece at pieceOffset. files must be ordered by
+// offset. The scan starts at from, which callers advance across increasing piece offsets since the
+// result never decreases; 0 is always a safe value for from.
+func pieceFirstFileIndex(pieceOffset int64, files []*File, from int) int {
+	for i := from; i < len(files); i++ {
+		if files[i].offset+files[i].length > pieceOffset {
 			return i
 		}
 	}
@@ -514,10 +518,10 @@ func pieceFirstFileIndex(pieceOffset int64, files []*File) int {
 }
 
 // Returns the index after the last file containing the piece. files must be
-// ordered by offset.
-func pieceEndFileIndex(pieceEndOffset int64, files []*File) int {
-	for i, f := range files {
-		if f.offset >= pieceEndOffset {
+// ordered by offset. from is as for pieceFirstFileIndex.
+func pieceEndFileIndex(pieceEndOffset int64, files []*File, from int) int {
+	for i := from; i < len(files); i++ {
+		if files[i].offset >= pieceEndOffset {
 			return i
 		}
 	}
