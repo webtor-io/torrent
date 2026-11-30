@@ -540,7 +540,7 @@ func pieceEndFileIndex(pieceEndOffset int64, files []*File, from int) int {
 // with 16 MiB pieces in production, 2026-09-22.
 func (t *Torrent) cacheLength() {
 	var l int64
-	for _, f := range t.info.UpvertedFiles() {
+	for f := range t.info.UpvertedFilesIter() {
 		l = max(l, f.TorrentOffset+f.Length)
 	}
 	t._length = Some(l)
