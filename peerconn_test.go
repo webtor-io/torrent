@@ -713,3 +713,89 @@ func TestPeerConnRejectsWrongHashes(t *testing.T) {
 		}
 	}
 }
+
+// In a v2 or hybrid torrent every file starts on a piece boundary, and libtorrent treats the gap
+// after a file's data as zero padding up to the piece length. It requests whole blocks that run into
+// the gap, which must be served with zeros rather than refused.
+func TestServePeerRequestsIntoV2PiecePadding(t *testing.T) {
+	const pieceLen = 4 * defaultChunkSize
+	// a.bin ends inside the second block of its piece. b.bin is the last file and ends inside the
+	// third block of its second piece.
+	// Bytes that depend on their offset and are never zero, so a wrong offset or missing padding shows.
+	fileData := func(n, seed int) []byte {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = byte((i+seed)%251 + 1)
+		}
+		return b
+	}
+	a := fileData(defaultChunkSize+3000, 0)
+	b := fileData(pieceLen+2*defaultChunkSize+5000, 100)
+	cfg := TestingConfig(t)
+	torrent := makeV2TestTorrent(t, cfg.DataDir, pieceLen, map[string][]byte{"a.bin": a, "b.bin": b})
+	cl, err := NewClient(cfg)
+	qt.Assert(t, qt.IsNil(err))
+	defer cl.Close()
+	tt := torrent.addTo(t, cl)
+	qt.Assert(t, qt.HasLen(tt.AddPieceLayers(torrent.layers), 0))
+	qt.Assert(t, qt.IsNil(tt.VerifyData()))
+	// Adding the layers starts a check of its own.
+	<-tt.Complete().On()
+
+	pc := cl.newConnection(nil, newConnectionOpts{network: "test"})
+	pc.setTorrent(tt)
+	pc.choking = false
+	zeros := make([]byte, defaultChunkSize)
+	for i, c := range []struct {
+		r    Request
+		want []byte
+	}{
+		// A block of data only.
+		{
+			Request{Index: 1, ChunkSpec: ChunkSpec{Begin: defaultChunkSize, Length: defaultChunkSize}},
+			b[defaultChunkSize : 2*defaultChunkSize],
+		},
+		// The block where a.bin ends.
+		{
+			Request{Index: 0, ChunkSpec: ChunkSpec{Begin: defaultChunkSize, Length: defaultChunkSize}},
+			append(slices.Clone(a[defaultChunkSize:]), zeros[3000:]...),
+		},
+		// A block of padding only.
+		{
+			Request{Index: 0, ChunkSpec: ChunkSpec{Begin: 3 * defaultChunkSize, Length: defaultChunkSize}},
+			zeros,
+		},
+		// The block where b.bin, the last file, ends.
+		{
+			Request{Index: 2, ChunkSpec: ChunkSpec{Begin: 2 * defaultChunkSize, Length: defaultChunkSize}},
+			append(slices.Clone(b[pieceLen+2*defaultChunkSize:]), zeros[5000:]...),
+		},
+	} {
+		qt.Check(t, qt.IsNil(pc.onReadRequest(c.r, false)), qt.Commentf("%v", c.r))
+		qt.Check(t, qt.HasLen(pc.unreadPeerRequests, i+1), qt.Commentf("%v not accepted", c.r))
+		data, err := pc.readPeerRequestData(c.r)
+		qt.Assert(t, qt.IsNil(err), qt.Commentf("%v", c.r))
+		qt.Assert(t, qt.DeepEquals(data, c.want), qt.Commentf("%v", c.r))
+	}
+	// A block that runs past the piece length is still refused.
+	r := Request{Index: 0, ChunkSpec: ChunkSpec{Begin: pieceLen - 1000, Length: defaultChunkSize}}
+	qt.Check(t, qt.IsNotNil(pc.onReadRequest(r, false)))
+}
+
+// A v1 torrent's last piece is really short, so a block past its end is still refused.
+func TestPeerRequestPastV1LastPieceRefused(t *testing.T) {
+	cl := newTestingClient(t)
+	tor := cl.newTorrentForTesting()
+	qt.Assert(t, qt.IsNil(tor.setInfoUnlocked(&metainfo.Info{
+		Pieces:      make([]byte, 2*metainfo.HashSize),
+		PieceLength: 2 * defaultChunkSize,
+		Length:      2*defaultChunkSize + 100,
+		Name:        "test",
+	})))
+	tor._completedPieces.Add(1)
+	pc := cl.newConnection(nil, newConnectionOpts{network: "test"})
+	pc.setTorrent(tor)
+	pc.choking = false
+	qt.Check(t, qt.IsNil(pc.onReadRequest(Request{Index: 1, ChunkSpec: ChunkSpec{Begin: 0, Length: 100}}, false)))
+	qt.Check(t, qt.IsNotNil(pc.onReadRequest(Request{Index: 1, ChunkSpec: ChunkSpec{Begin: 0, Length: defaultChunkSize}}, false)))
+}
