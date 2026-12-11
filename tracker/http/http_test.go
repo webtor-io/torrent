@@ -120,6 +120,36 @@ func TestUnmarshalPeersMalformed(t *testing.T) {
 			input:     "d5:peersld2:ip9:not-an-ip4:porti6881eeee",
 			wantCount: 0,
 		},
+		{
+			// An empty peer dict: a 4-byte peers value, "ldee".
+			name:      "EmptyDict",
+			input:     "d8:intervali1800e5:peersldeee",
+			wantCount: 0,
+		},
+		{
+			// An empty peer dict between two valid peers.
+			name:      "MixedValidAndEmptyDict",
+			input:     "d5:peersld2:ip7:1.2.3.44:porti6881eeded2:ip7:5.6.7.84:porti6882eeee",
+			wantCount: 2,
+		},
+		{
+			// Valid "ip", no "port".
+			name:      "MissingPort",
+			input:     "d5:peersld2:ip7:1.2.3.4eee",
+			wantCount: 0,
+		},
+		{
+			// Valid "ip", "port" is a string.
+			name:      "WrongPortType",
+			input:     "d5:peersld2:ip7:1.2.3.44:port4:6881eee",
+			wantCount: 0,
+		},
+		{
+			// "peer id" is optional: one of the wrong type is ignored, the peer is kept.
+			name:      "WrongPeerIdType",
+			input:     "d5:peersld2:ip7:1.2.3.47:peer idi1e4:porti6881eeee",
+			wantCount: 1,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
