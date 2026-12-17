@@ -1170,7 +1170,7 @@ func (c *PeerConn) uploadAllowed() bool {
 	if c.t.dataUploadDisallowed {
 		return false
 	}
-	if c.t.seeding() {
+	if c.t.seeding() && !c.t.cl.config.ReciprocalUploadOnly {
 		return true
 	}
 	if !c.peerHasWantedPieces() {

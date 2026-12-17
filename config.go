@@ -73,6 +73,11 @@ type ClientConfig struct {
 	// Upload even after there's nothing in it for us. By default uploading is
 	// not altruistic, we'll only upload to encourage the peer to reciprocate.
 	Seed bool `long:"seed"`
+	// With Seed, keep seeding's connection behaviour (dialing, tracker NumWant, DHT announces,
+	// keepalives to interested peers) but upload data only under the reciprocity rule that
+	// applies when not seeding: to a peer that has pieces we want, and no more than 100 KiB
+	// beyond what we have read from it.
+	ReciprocalUploadOnly bool
 	// Only applies to chunks uploaded to peers, to maintain responsiveness communicating local
 	// Client state to peers. Each limiter token represents one byte. The Limiter's burst must be
 	// large enough to fit a whole chunk, which is usually 16 KiB (see TorrentSpec.ChunkSize). If
