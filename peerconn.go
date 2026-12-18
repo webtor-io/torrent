@@ -1947,14 +1947,18 @@ func (cn *PeerConn) onNeedUpdateRequests(reason updateRequestReason) {
 
 // Returns true if it was valid to reject the request.
 func (c *PeerConn) remoteRejectedRequest(r RequestIndex) bool {
+	reason := peerUpdateRequestsRemoteRejectReason
 	if c.deleteRequest(r) {
 		c.decPeakRequests()
-	} else if !c.requestState.Cancelled.CheckedRemove(r) {
-		// The request was already cancelled.
+	} else if c.requestState.Cancelled.CheckedRemove(r) {
+		// This acknowledges our cancel: the peer didn't refuse anything. Update as for the
+		// cancel itself, which couldn't while the ack was pending, so requests can be added.
+		reason = peerUpdateRequestsPeerCancelReason
+	} else {
 		return false
 	}
 	if c.isLowOnRequests() {
-		c.onNeedUpdateRequests(peerUpdateRequestsRemoteRejectReason)
+		c.onNeedUpdateRequests(reason)
 	}
 	c.decExpectedChunkReceive(r)
 	return true
