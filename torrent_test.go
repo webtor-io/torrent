@@ -136,6 +136,7 @@ func testEmptyFilesAndZeroPieceLength(t *testing.T, cfg *ClientConfig) {
 	require.True(t, cl.WaitAll())
 	assert.True(t, tt.Complete().Bool())
 	assert.True(t, missinggo.FilePathExists(fp))
+	assert.Empty(t, tt.Files()[0].State())
 }
 
 func TestEmptyFilesAndZeroPieceLengthWithFileStorage(t *testing.T) {
