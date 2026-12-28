@@ -411,7 +411,8 @@ func (t *Torrent) metadataPieceCount() int {
 
 func (t *Torrent) haveMetadataPiece(piece int) bool {
 	if t.haveInfo() {
-		return (1<<14)*piece < len(t.metadataBytes)
+		// Not (1<<14)*piece: the index comes from the peer, and the product can overflow.
+		return piece < t.metadataPieceCount()
 	} else {
 		return piece < len(t.metadataCompletedChunks) && t.metadataCompletedChunks[piece]
 	}
@@ -705,7 +706,8 @@ func (t *Torrent) setMetadataSize(size int) (err error) {
 		// We already know the correct metadata size.
 		return
 	}
-	if uint32(size) > maxMetadataSize {
+	// The size comes from the peer: as uint32 a negative or huge one could pass.
+	if size < 0 || size > int(maxMetadataSize) {
 		return log.WithLevel(log.Warning, errors.New("bad size"))
 	}
 	if len(t.metadataBytes) == size {

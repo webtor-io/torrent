@@ -1501,15 +1501,18 @@ func (pc *PeerConn) onReadHashes(msg *pp.Message) (err error) {
 	if file == nil {
 		return fmt.Errorf("no file for pieces root %x", msg.PiecesRoot)
 	}
+	if msg.ProofLayers != 0 {
+		// We never ask for them, and don't handle them yet.
+		return errors.New("proof layers not supported")
+	}
+	if int64(msg.Index) > int64(file.numPieces()) {
+		return fmt.Errorf("bad hashes index %d", msg.Index)
+	}
 	filePieceHashes := pc.receivedHashPieces[msg.PiecesRoot]
 	if filePieceHashes == nil {
 		filePieceHashes = make([][32]byte, file.numPieces())
 		generics.MakeMapIfNil(&pc.receivedHashPieces)
 		pc.receivedHashPieces[msg.PiecesRoot] = filePieceHashes
-	}
-	if msg.ProofLayers != 0 {
-		// This isn't handled yet.
-		panic(msg.ProofLayers)
 	}
 	copy(filePieceHashes[msg.Index:], msg.Hashes)
 	root := merkle.RootWithPadHash(
