@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -102,6 +103,8 @@ type PeerConn struct {
 	sentDhtPing bool
 	// The metadata_size from the peer's extended handshake, or 0.
 	peerMetadataSize int
+	// The peer sent a metadata piece since we last asked it again for the ones it rejected.
+	sentMetadata bool
 
 	requestState requestStrategy.PeerRequestState
 
@@ -582,13 +585,13 @@ func (cn *PeerConn) peerSentHaveNone() error {
 	return nil
 }
 
-// Which metadata this peer's pieces are part of.
-func (c *PeerConn) metadataKey() (key metadataKey) {
-	key.size = c.peerMetadataSize
-	if c.t.metadataPerConn {
-		key.conn = c
+// Asks again for the metadata pieces that the peer rejected, once it has answered all requests. Some
+// peers only take so many at a time. It has to have sent a piece too, or this could go on forever.
+func (c *PeerConn) retryMetadataRequests() {
+	if c.sentMetadata && !slices.Contains(c.metadataRequests, true) {
+		c.sentMetadata = false
+		c.requestPendingMetadata()
 	}
-	return
 }
 
 func (c *PeerConn) requestPendingMetadata() {
@@ -601,8 +604,13 @@ func (c *PeerConn) requestPendingMetadata() {
 	}
 	// Request metadata pieces that we don't have in a random order.
 	var pending []int
-	partial := c.t.partialMetadata[c.metadataKey()]
-	for index := range metadataPieceCount(c.peerMetadataSize) {
+	key := metadataKey{size: c.peerMetadataSize}
+	if c.t.metadataPerConn {
+		key.conn = c
+	}
+	partial := c.t.partialMetadata[key]
+	// If the peer didn't tell the size, it comes with the first piece.
+	for index := range max(1, metadataPieceCount(c.peerMetadataSize)) {
 		if (partial == nil || partial.pieces[index] == nil) && !c.requestedMetadataPiece(index) {
 			pending = append(pending, index)
 		}
@@ -1160,8 +1168,8 @@ func (c *PeerConn) onReadExtendedMsg(id pp.ExtensionNumber, payload []byte) (err
 			if err = checkMetadataSize(d.MetadataSize); err != nil {
 				return fmt.Errorf("setting metadata size to %d: %w", d.MetadataSize, err)
 			}
-			// The handshake can be repeated, but the info has only one size.
-			if c.peerMetadataSize == 0 {
+			if c.peerMetadataSize != d.MetadataSize {
+				delete(t.partialMetadata, metadataKey{c.peerMetadataSize, c})
 				c.peerMetadataSize = d.MetadataSize
 			}
 		}

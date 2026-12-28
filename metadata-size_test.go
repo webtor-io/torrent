@@ -2,9 +2,12 @@ package torrent
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,19 +19,32 @@ import (
 	pp "github.com/anacrolix/torrent/peer_protocol"
 )
 
-// Connects to cl as a peer that claims a metadata size, and sends what serve returns for the pieces
-// it's asked for. Returns a channel that's closed with the conn.
-func connectMetadataPeer(t *testing.T, cl *Client, ih metainfo.Hash, id byte, size int, serve func(piece int) []byte) <-chan struct{} {
+type metadataTestPeer struct {
+	size int
+	// Leaves the size out of its handshake.
+	noClaim bool
+	// Returns the data for a piece, nil for no answer, or empty for a reject.
+	serve func(piece int) []byte
+	// Closes the conn after sending this many pieces, if not 0.
+	closeAfter int
+}
+
+// Connects to cl. Returns a channel that's closed with the conn.
+func (p metadataTestPeer) connect(t *testing.T, cl *Client, ih metainfo.Hash, id byte) <-chan struct{} {
 	c, err := net.Dial("tcp", cl.ListenAddrs()[0].String())
 	qt.Assert(t, qt.IsNil(err))
 	t.Cleanup(func() { c.Close() })
 	_, err = pp.Handshake(context.Background(), c, &ih, [20]byte{id}, pp.NewPeerExtensionBytes(pp.ExtensionBitLtep, pp.ExtensionBitFast))
 	qt.Assert(t, qt.IsNil(err))
+	claim := p.size
+	if p.noClaim {
+		claim = 0
+	}
 	_, err = c.Write(append(pp.Message{
 		Type: pp.Extended,
 		ExtendedPayload: bencode.MustMarshal(pp.ExtendedHandshakeMessage{
 			M:            map[pp.ExtensionName]pp.ExtensionNumber{pp.ExtensionNameMetadata: 1},
-			MetadataSize: size,
+			MetadataSize: claim,
 		}),
 	}.MustMarshalBinary(), pp.Message{Type: pp.HaveNone}.MustMarshalBinary()...))
 	qt.Assert(t, qt.IsNil(err))
@@ -37,6 +53,7 @@ func connectMetadataPeer(t *testing.T, cl *Client, ih metainfo.Hash, id byte, si
 		defer close(closed)
 		dec := pp.Decoder{R: bufio.NewReader(c), MaxLength: 1 << 20}
 		var metadataId pp.ExtensionNumber
+		sent := 0
 		for {
 			var m pp.Message
 			if dec.Decode(&m) != nil {
@@ -53,32 +70,54 @@ func connectMetadataPeer(t *testing.T, cl *Client, ih metainfo.Hash, id byte, si
 			}
 			var req pp.ExtendedMetadataRequestMsg
 			bencode.Unmarshal(m.ExtendedPayload, &req)
-			data := serve(req.Piece)
+			data := p.serve(req.Piece)
 			if data == nil {
 				continue
+			}
+			msgType := pp.DataMetadataExtensionMsgType
+			if len(data) == 0 {
+				msgType = pp.RejectMetadataExtensionMsgType
 			}
 			c.Write(pp.Message{
 				Type:       pp.Extended,
 				ExtendedID: metadataId,
 				ExtendedPayload: append(bencode.MustMarshal(pp.ExtendedMetadataRequestMsg{
 					Piece:     req.Piece,
-					TotalSize: size,
-					Type:      pp.DataMetadataExtensionMsgType,
+					TotalSize: p.size,
+					Type:      msgType,
 				}), data...),
 			}.MustMarshalBinary())
+			if len(data) != 0 {
+				sent++
+			}
+			if sent != 0 && sent == p.closeAfter {
+				c.(*net.TCPConn).CloseWrite()
+				io.Copy(io.Discard, c)
+				return
+			}
 		}
 	}()
 	return closed
 }
 
+func infoBytesForTesting(t *testing.T, metadataPieces int) []byte {
+	numPieces := metadataPieces*(1<<14)/metainfo.HashSize - 10
+	b := bencode.MustMarshal(metainfo.Info{
+		Name:        "a",
+		PieceLength: 1 << 14,
+		Length:      int64(numPieces) << 14,
+		// Not zeros, which the tests send as bad metadata.
+		Pieces: bytes.Repeat([]byte{1}, numPieces*metainfo.HashSize),
+	})
+	qt.Assert(t, qt.Equals(metadataPieceCount(len(b)), metadataPieces))
+	return b
+}
+
 // One good peer is enough to get the info, whatever another one claims and sends.
 func TestMetadataWithLyingPeer(t *testing.T) {
 	const piece = 1 << 14
-	infoBytes := bencode.MustMarshal(metainfo.Info{
-		Name: "a", PieceLength: piece, Length: 1000 * piece, Pieces: make([]byte, 1000*metainfo.HashSize),
-	})
+	infoBytes := infoBytesForTesting(t, 2)
 	size := len(infoBytes)
-	qt.Assert(t, qt.Equals(metadataPieceCount(size), 2))
 	// Has all of its pieces except the given one.
 	allBut := func(missing int) func(int) []byte {
 		return func(i int) []byte {
@@ -119,14 +158,14 @@ func TestMetadataWithLyingPeer(t *testing.T) {
 				release := make(chan struct{})
 				var good <-chan struct{}
 				connect := map[bool]func(){
-					true: func() { connectMetadataPeer(t, cl, ih, 1, liar.size, liar.serve) },
+					true: func() { metadataTestPeer{size: liar.size, serve: liar.serve}.connect(t, cl, ih, 1) },
 					false: func() {
-						good = connectMetadataPeer(t, cl, ih, 2, size, func(i int) []byte {
+						good = metadataTestPeer{size: size, serve: func(i int) []byte {
 							if i == 1 {
 								<-release
 							}
 							return infoBytes[i*piece : min(size, (i+1)*piece)]
-						})
+						}}.connect(t, cl, ih, 2)
 					},
 				}
 				connect[liarFirst]()
@@ -146,38 +185,108 @@ func TestMetadataWithLyingPeer(t *testing.T) {
 	}
 }
 
+// Peers that don't send all of the metadata, or not at once, still help.
+func TestMetadataFromUnreliablePeers(t *testing.T) {
+	const piece = 1 << 14
+	infoBytes := infoBytesForTesting(t, 6)
+	size := len(infoBytes)
+	serve := func(i int) []byte { return infoBytes[i*piece : min(size, (i+1)*piece)] }
+	junk := func(i int) []byte { return make([]byte, len(serve(i))) }
+	leavesEarly := metadataTestPeer{size: size, serve: serve, closeAfter: 3}
+	for name, peers := range map[string][]metadataTestPeer{
+		"leave early": {leavesEarly},
+		"leave early, after one with a bad piece": {{size: size, serve: junk, closeAfter: 1}, leavesEarly},
+		"leave early, after one with a wrong size": {
+			{size: 2 * piece, serve: func(int) []byte { return make([]byte, piece) }, closeAfter: 1}, leavesEarly,
+		},
+		"no size": {{size: size, serve: serve, noClaim: true}},
+		"rejects all but one at first": {{size: size, serve: func() func(int) []byte {
+			rejected := map[int]bool{0: true}
+			return func(i int) []byte {
+				if !rejected[i] {
+					rejected[i] = true
+					return []byte{}
+				}
+				return serve(i)
+			}
+		}()}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg := TestingConfig(t)
+			cfg.DisableUTP = true
+			cfg.DisableIPv6 = true
+			cl, err := NewClient(cfg)
+			qt.Assert(t, qt.IsNil(err))
+			defer cl.Close()
+			ih := metainfo.HashBytes(infoBytes)
+			tt, _ := cl.AddTorrentInfoHash(ih)
+			for i := range 50 {
+				p := peers[min(i, len(peers)-1)]
+				closed := p.connect(t, cl, ih, byte(i))
+				select {
+				case <-tt.GotInfo():
+					return
+				case <-closed:
+				case <-time.After(3 * time.Second):
+					t.Fatal("no info")
+				}
+			}
+			t.Fatal("no info")
+		})
+	}
+}
+
+// Two peers that each only answer for one half have to send it again if a bad piece spoiled it.
+func TestMetadataFromPeersWithHalf(t *testing.T) {
+	const piece = 1 << 14
+	infoBytes := infoBytesForTesting(t, 6)
+	size := len(infoBytes)
+	cl := newTestingClient(t)
+	ih := metainfo.HashBytes(infoBytes)
+	tt, _ := cl.AddTorrentInfoHash(ih)
+	<-metadataTestPeer{size: size, closeAfter: 1, serve: func(i int) []byte {
+		return make([]byte, min(piece, size-i*piece))
+	}}.connect(t, cl, ih, 1)
+	for half := range 2 {
+		metadataTestPeer{size: size, serve: func(i int) []byte {
+			if i/3 != half {
+				return nil
+			}
+			return infoBytes[i*piece : min(size, (i+1)*piece)]
+		}}.connect(t, cl, ih, byte(2+half))
+	}
+	select {
+	case <-tt.GotInfo():
+	case <-time.After(5 * time.Second):
+		t.Fatal("no info")
+	}
+}
+
 // A peer that only sends bad metadata isn't asked forever.
 func TestBadMetadataPeerDropped(t *testing.T) {
 	cl := newTestingClient(t)
 	ih := metainfo.Hash{1}
 	cl.AddTorrentInfoHash(ih)
 	select {
-	case <-connectMetadataPeer(t, cl, ih, 1, 100, func(int) []byte { return make([]byte, 100) }):
+	case <-metadataTestPeer{size: 100, serve: func(int) []byte { return make([]byte, 100) }}.connect(t, cl, ih, 1):
 	case <-time.After(5 * time.Second):
 		t.Fatal("still connected")
 	}
 }
 
-// Peers that come and go don't leave their metadata pieces behind.
-func TestMetadataPiecesOfClosedConns(t *testing.T) {
+// A peer that rejects all requests isn't asked again.
+func TestMetadataRejectingPeer(t *testing.T) {
 	cl := newTestingClient(t)
-	tt, _ := cl.AddTorrentInfoHash(metainfo.Hash{1})
-	cl.lock()
-	defer cl.unlock()
-	for _, perConn := range []bool{false, true} {
-		tt.metadataPerConn = perConn
-		for i := range 10 {
-			c := cl.newConnection(nil, newConnectionOpts{network: "test"})
-			c.setTorrent(tt)
-			c.peerMetadataSize = 1<<15 + i
-			tt.conns[c] = struct{}{}
-			qt.Assert(t, qt.IsNil(tt.gotMetadataPiece(c, 0, make([]byte, 1<<14))))
-			c.closed.Set()
-			tt.deletePeerConn(c)
-		}
-		// One is kept, for peers that don't stay for long.
-		qt.Check(t, qt.HasLen(tt.partialMetadata, 1))
-	}
+	ih := metainfo.Hash{1}
+	cl.AddTorrentInfoHash(ih)
+	var requests atomic.Int32
+	metadataTestPeer{size: 2 << 14, serve: func(int) []byte {
+		requests.Add(1)
+		return []byte{}
+	}}.connect(t, cl, ih, 1)
+	time.Sleep(200 * time.Millisecond)
+	qt.Check(t, qt.Equals(requests.Load(), 2))
 }
 
 // Peers can't make us hold any amount of metadata, and the ones with the most have to go first.
@@ -196,12 +305,17 @@ func TestMetadataPiecesLimit(t *testing.T) {
 		tt.conns[c] = struct{}{}
 		return c
 	}
+	// The first to go are pieces that no conn claims the size of.
+	gone := newConn(piece + 1)
+	qt.Assert(t, qt.IsNil(tt.gotMetadataPiece(gone, 0, make([]byte, piece))))
+	gone.closed.Set()
+	tt.deletePeerConn(gone)
 	good := newConn(2 * piece)
 	// A message can have anything between its header and the piece.
 	message := make([]byte, 10*piece)
 	qt.Assert(t, qt.IsNil(tt.gotMetadataPiece(good, 0, message[9*piece:])))
 	message[9*piece] = 1
-	qt.Check(t, qt.Equals(tt.partialMetadata[good.metadataKey()].pieces[0][0], 0), qt.Commentf("message kept"))
+	qt.Check(t, qt.Equals(tt.partialMetadata[metadataKey{size: 2 * piece}].pieces[0][0], 0), qt.Commentf("message kept"))
 	for i := range 10 {
 		c := newConn(100*piece + i)
 		for index := range 10 {
@@ -223,6 +337,14 @@ func TestMetadataPiecesLimit(t *testing.T) {
 	}
 	qt.Check(t, qt.IsFalse(good.closed.IsSet()))
 	qt.Check(t, qt.IsTrue(len(tt.conns) < 11))
+	qt.Check(t, qt.IsNil(tt.partialMetadata[metadataKey{size: piece + 1}]))
+	// What was put together for a conn alone goes with it.
+	tt.metadataPerConn = true
+	qt.Assert(t, qt.IsNil(tt.gotMetadataPiece(good, 0, message[:piece])))
+	qt.Check(t, qt.IsNotNil(tt.partialMetadata[metadataKey{2 * piece, good}]))
+	good.closed.Set()
+	tt.deletePeerConn(good)
+	qt.Check(t, qt.IsNil(tt.partialMetadata[metadataKey{2 * piece, good}]))
 }
 
 // What other peers claimed isn't passed on as our own claim: clients without the info kept a wrong

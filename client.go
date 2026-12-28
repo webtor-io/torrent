@@ -1345,12 +1345,23 @@ func (cl *Client) gotMetadataExtensionMsg(payload []byte, t *Torrent, c *PeerCon
 		if begin < 0 || begin >= len(payload) {
 			return fmt.Errorf("data has bad offset in payload: %d", begin)
 		}
+		if c.peerMetadataSize == 0 {
+			if err = checkMetadataSize(d.TotalSize); err != nil {
+				return fmt.Errorf("setting metadata size to %d: %w", d.TotalSize, err)
+			}
+			c.peerMetadataSize = d.TotalSize
+		}
 		if d.TotalSize != c.peerMetadataSize {
 			c.protocolLogger.Levelf(log.Debug, "ignoring metadata piece for total size %v", d.TotalSize)
 			return nil
 		}
 		c.lastUsefulChunkReceived = time.Now()
-		return t.gotMetadataPiece(c, piece, payload[begin:])
+		if err = t.gotMetadataPiece(c, piece, payload[begin:]); err != nil {
+			return err
+		}
+		c.sentMetadata = true
+		c.retryMetadataRequests()
+		return nil
 	case pp.RequestMetadataExtensionMsgType:
 		if !t.haveMetadataPiece(piece) {
 			c.write(t.newMetadataExtensionMessage(c, pp.RejectMetadataExtensionMsgType, d.Piece, nil))
@@ -1361,6 +1372,10 @@ func (cl *Client) gotMetadataExtensionMsg(payload []byte, t *Torrent, c *PeerCon
 		c.write(t.newMetadataExtensionMessage(c, pp.DataMetadataExtensionMsgType, piece, t.metadataBytes[start:start+t.metadataPieceSize(piece)]))
 		return nil
 	case pp.RejectMetadataExtensionMsgType:
+		if c.requestedMetadataPiece(piece) {
+			c.metadataRequests[piece] = false
+			c.retryMetadataRequests()
+		}
 		return nil
 	default:
 		return errors.New("unknown msg_type value")
