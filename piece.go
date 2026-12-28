@@ -452,6 +452,9 @@ func (p *Piece) setV2Hash(v2h [32]byte) {
 	if !oldV2Hash.Ok && p.hash == nil {
 		p.t.updatePieceCompletion(p.index)
 		p.t.queueInitialPieceCheck(p.index)
+		// Without a hash the piece was pending but not up for requests.
+		p.t.updatePiecePriority(p.index, "Piece.setV2Hash")
+		p.t.updatePeerRequestsForPiece(p.index, "Piece.setV2Hash")
 	}
 }
 
