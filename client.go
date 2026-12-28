@@ -541,10 +541,14 @@ func (cl *Client) Close() (errs []error) {
 	panicif.NotZero(len(cl.torrents))
 	panicif.NotZero(len(cl.torrentsByShortHash))
 	cl.clearPortMappings()
-	for i := range cl.onClose {
-		cl.onClose[len(cl.onClose)-1-i]()
-	}
+	onClose := cl.onClose
 	cl.unlock()
+	// Not with the client locked: closing a uTP socket waits for go-libutp's mutex, and go-libutp can
+	// hold that while it waits for us in firewallCallback. The mutex is shared by every Client in the
+	// process.
+	for i := range onClose {
+		onClose[len(onClose)-1-i]()
+	}
 	cl.event.Broadcast()
 	closeGroup.Wait() // defer is LIFO. We want to Wait() after cl.unlock()
 	return
