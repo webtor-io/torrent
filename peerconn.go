@@ -927,13 +927,18 @@ func (c *PeerConn) mainReadLoop() (err error) {
 		// Replies to the peer are buffered from here. Stop reading until the writer catches up.
 		if wait, taken := c.messageWriter.readLoopShouldWait(); wait {
 			cl.unlock()
+			timeout := time.NewTimer(peerReadTimeout)
 			select {
 			case <-taken:
 			case <-c.closed.Done():
+			case <-timeout.C:
+				// The read deadline doesn't run while we aren't reading.
+				err = errors.New("timed out waiting for the peer to read")
 			}
+			timeout.Stop()
 			cl.lock()
-			if t.closed.IsSet() || c.closed.IsSet() {
-				return nil
+			if err != nil || t.closed.IsSet() || c.closed.IsSet() {
+				return
 			}
 			continue
 		}

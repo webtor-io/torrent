@@ -12,6 +12,9 @@ import (
 	pp "github.com/anacrolix/torrent/peer_protocol"
 )
 
+// Keep-alives should be received every 2 mins. Give a bit of gracetime.
+const peerReadTimeout = 150 * time.Second
+
 // Wraps a raw connection and provides the interface we want for using the
 // connection in the message loop.
 type deadlineReader struct {
@@ -20,8 +23,7 @@ type deadlineReader struct {
 }
 
 func (r deadlineReader) Read(b []byte) (int, error) {
-	// Keep-alives should be received every 2 mins. Give a bit of gracetime.
-	err := r.nc.SetReadDeadline(time.Now().Add(150 * time.Second))
+	err := r.nc.SetReadDeadline(time.Now().Add(peerReadTimeout))
 	if err != nil {
 		return 0, fmt.Errorf("error setting read deadline: %s", err)
 	}
