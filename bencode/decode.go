@@ -56,10 +56,13 @@ func (d *Decoder) Decode(v interface{}) (err error) {
 		if r == nil {
 			return
 		}
-		_, ok := r.(runtime.Error)
-		if ok {
-			panic(r)
+		if e, ok := r.(runtime.Error); ok {
+			// An Unmarshaler can't handle the input, such as that of krpc.NodeAddr in the DHT package if
+			// it's short.
+			err = fmt.Errorf("unmarshalling: %w", e)
+			return
 		}
+		var ok bool
 		if err, ok = r.(error); !ok {
 			panic(r)
 		}

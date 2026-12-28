@@ -510,6 +510,14 @@ func (cl *Client) NewAnacrolixDhtServer(conn net.PacketConn) (s *dht.Server, err
 	if f := cl.config.ConfigureAnacrolixDhtServer; f != nil {
 		f(&cfg)
 	}
+	onQuery := cfg.OnQuery
+	cfg.OnQuery = func(query *krpc.Msg, source net.Addr) (propagate bool) {
+		// The server expects that these have arguments.
+		if query.A == nil && (query.Q == "announce_peer" || query.Q == "put") {
+			return false
+		}
+		return onQuery == nil || onQuery(query, source)
+	}
 	s, err = dht.NewServer(&cfg)
 	if err == nil {
 		go s.TableMaintainer()
