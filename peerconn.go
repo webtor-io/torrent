@@ -110,6 +110,8 @@ type PeerConn struct {
 	// Hash requests sent to the peer. If there's an issue we probably don't want to reissue these,
 	// because I haven't implemented it smart enough yet.
 	sentHashRequests map[hashRequest]struct{}
+	// Those the peer has replied to. A request is sent once per conn at most, whatever came of it.
+	answeredHashRequests map[hashRequest]struct{}
 	// Hash pieces received from the peer, mapped from pieces root to piece layer hashes. This way
 	// we can verify all the pieces for a file when they're all arrived before submitting them to
 	// the torrent.
@@ -1529,7 +1531,7 @@ file:
 				ProofLayers: proofLayers,
 			}
 			hr := hashRequestFromMessage(msg)
-			if generics.MapContains(pc.sentHashRequests, hr) {
+			if generics.MapContains(pc.sentHashRequests, hr) || generics.MapContains(pc.answeredHashRequests, hr) {
 				continue
 			}
 			pc.write(msg)
@@ -1548,6 +1550,8 @@ func (pc *PeerConn) onReadHashes(msg *pp.Message) (err error) {
 		return fmt.Errorf("received unsolicited hashes message: %v", hr)
 	}
 	delete(pc.sentHashRequests, hr)
+	generics.MakeMapIfNil(&pc.answeredHashRequests)
+	pc.answeredHashRequests[hr] = struct{}{}
 	if msg.ProofLayers != 0 {
 		return errors.New("proof layers not supported")
 	}
@@ -1593,9 +1597,14 @@ func (pc *PeerConn) onReadHashes(msg *pp.Message) (err error) {
 		log.Info,
 		"got piece hashes for file %v (num pieces %v)",
 		file, numPieces)
-	for filePieceIndex, peerHash := range fileHashes.hashes {
-		torrentPieceIndex := file.BeginPieceIndex() + filePieceIndex
-		pc.t.piece(torrentPieceIndex).setV2Hash(peerHash)
+	// Files with the same content share a pieces root.
+	for _, f := range *pc.t.files {
+		if f.piecesRoot != file.piecesRoot || f.numPieces() != numPieces {
+			continue
+		}
+		for filePieceIndex, peerHash := range fileHashes.hashes {
+			pc.t.piece(f.BeginPieceIndex() + filePieceIndex).setV2Hash(peerHash)
+		}
 	}
 	return nil
 }
