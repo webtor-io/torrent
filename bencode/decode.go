@@ -598,7 +598,14 @@ func (d *Decoder) readOneValue() bool {
 // Returns false at the end of the container.
 func (d *Decoder) skipValue() bool {
 	d.buf.Reset()
-	return d.readOneValue()
+	// Integers are read into what's in the buffer.
+	defer d.buf.Reset()
+	if d.readOneValue() {
+		return true
+	}
+	// Consume the end, like parseValue.
+	d.readByte()
+	return false
 }
 
 func (d *Decoder) parseUnmarshaler(v reflect.Value) bool {
@@ -615,6 +622,7 @@ func (d *Decoder) parseUnmarshaler(v reflect.Value) bool {
 	}
 	m := v.Interface().(Unmarshaler)
 	err := m.UnmarshalBencode(d.buf.Bytes())
+	d.buf.Reset()
 	if err != nil {
 		panic(&UnmarshalerError{v.Type(), err})
 	}
