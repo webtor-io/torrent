@@ -1103,7 +1103,8 @@ func (c *PeerConn) onReadExtendedMsg(id pp.ExtensionNumber, payload []byte) (err
 		c.requestPendingMetadata()
 		if !t.cl.config.DisablePEX {
 			// BEP 27: a private torrent's peers are never shared, so they aren't listed.
-			if !t.isPrivate() {
+			// The extended handshake can be repeated, only list the conn once.
+			if !t.isPrivate() && !c.pex.Listed {
 				t.pex.Add(c) // we learnt enough now
 			}
 			// This checks the extension is supported internally.
