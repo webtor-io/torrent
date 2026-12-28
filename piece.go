@@ -420,15 +420,10 @@ func (p *Piece) requestIndexBegin() RequestIndex {
 	return p.t.pieceRequestIndexBegin(p.index)
 }
 
-// The maximum end request index for the piece. Some of the requests might not be valid, it's for
-// cleaning up arrays and bitmaps in broad strokes.
+// The end request index for the piece. In v2 a file can end in a short piece anywhere in the torrent,
+// and the indexes from there to the next piece are for no chunk.
 func (p *Piece) requestIndexMaxEnd() RequestIndex {
-	new := min(p.t.pieceRequestIndexBegin(p.index+1), p.t.maxEndRequest())
-	if false {
-		old := p.t.pieceRequestIndexBegin(p.index + 1)
-		panicif.NotEq(new, old)
-	}
-	return new
+	return p.requestIndexBegin() + p.numChunks()
 }
 
 func (p *Piece) availability() int {

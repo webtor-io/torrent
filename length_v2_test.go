@@ -3,6 +3,8 @@ package torrent
 import (
 	"testing"
 
+	"github.com/go-quicktest/qt"
+
 	"github.com/anacrolix/torrent/metainfo"
 )
 
@@ -76,5 +78,24 @@ func TestOffsetRequest_V2Padding(t *testing.T) {
 		} else if ok && (off < tor.requestOffset(req) || off >= tor.requestOffset(req)+int64(req.Length)) {
 			t.Errorf("offsetRequest(%d) = %+v, which doesn't contain it", off, req)
 		}
+	}
+}
+
+// While the last chunk of a piece is being written the piece is all dirty, but not queued for
+// hashing. In a short piece before the last one, the request index after it was taken for a clean
+// chunk, and webseed requests panicked on it.
+func TestFirstCleanChunk_V2ShortPiece(t *testing.T) {
+	tor := &Torrent{cl: &Client{}, info: v2Info(), chunkSize: 4}
+	tor._chunksPerRegularPiece = 4
+	tor.cacheLength()
+	tor.initFiles()
+	tor.makePieces()
+	for i := range tor.pieces {
+		p := tor.piece(i)
+		for ri := p.requestIndexBegin(); ri < p.requestIndexBegin()+p.numChunks(); ri++ {
+			qt.Check(t, qt.IsTrue(p.firstCleanChunk().Ok))
+			tor.dirtyChunks.Add(ri)
+		}
+		qt.Check(t, qt.IsFalse(p.firstCleanChunk().Ok), qt.Commentf("piece %v, %v chunks", i, p.numChunks()))
 	}
 }
