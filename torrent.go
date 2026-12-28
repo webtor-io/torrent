@@ -3583,6 +3583,10 @@ func (t *Torrent) eachShortInfohash(each func(short [20]byte)) {
 }
 
 func (t *Torrent) getFileByPiecesRoot(hash [32]byte) *File {
+	// A peer can send hashes before we have the info.
+	if t.files == nil {
+		return nil
+	}
 	for _, f := range *t.files {
 		if !f.piecesRoot.Ok {
 			continue
