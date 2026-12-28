@@ -1999,7 +1999,12 @@ func (t *Torrent) bytesCompleted() int64 {
 	if !t.haveInfo() {
 		return 0
 	}
-	return t.length() - t.bytesLeft()
+	// Not from t.length(), which has the padding between v2 files that bytesLeft doesn't.
+	n := -t.bytesLeft()
+	for _, f := range *t.files {
+		n += f.length
+	}
+	return n
 }
 
 func (t *Torrent) SetInfoBytes(b []byte) (err error) {

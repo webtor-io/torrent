@@ -167,6 +167,19 @@ func TestAddV2OnlyMetaInfo(t *testing.T) {
 	qt.Check(t, qt.ErrorMatches(err, "v2-only torrents .*"))
 }
 
+// The padding after files counted as downloaded.
+func TestV2BytesCompletedWithoutPadding(t *testing.T) {
+	cfg := TestingConfig(t)
+	torrent := makeV2TestTorrent(t, cfg.DataDir, 1<<14, map[string][]byte{"a": {1, 2, 3}, "b": {4}})
+	qt.Assert(t, qt.IsNil(os.Remove(filepath.Join(cfg.DataDir, "v2", "a"))))
+	cl, err := NewClient(cfg)
+	qt.Assert(t, qt.IsNil(err))
+	defer cl.Close()
+	tt := torrent.addTo(t, cl)
+	tt.VerifyData()
+	qt.Check(t, qt.Equals(tt.BytesCompleted(), 1))
+}
+
 // A reader of the whole torrent waited forever for the padding after a file.
 func TestTorrentReaderStopsAtV2Padding(t *testing.T) {
 	cfg := TestingConfig(t)
