@@ -2439,6 +2439,9 @@ func (t *Torrent) timeboxedAnnounceToDht(s DhtServer) error {
 	}
 }
 
+// How long to wait before announcing to a DHT server again after an error.
+const dhtAnnounceErrorDelay = 5 * time.Second
+
 func (t *Torrent) dhtAnnouncer(s DhtServer) {
 	cl := t.cl
 	cl.lock()
@@ -2476,6 +2479,12 @@ func (t *Torrent) dhtAnnouncer(s DhtServer) {
 			err := t.timeboxedAnnounceToDht(s)
 			if err != nil {
 				t.logger.WithDefaultLevel(log.Warning).Printf("error announcing %q to DHT: %s", t, err)
+				// Probably DNS trouble looking up the bootstrap nodes. Without a pause this loop
+				// spins. https://github.com/anacrolix/torrent/issues/1029
+				select {
+				case <-t.closed.Done():
+				case <-time.After(dhtAnnounceErrorDelay):
+				}
 			}
 		}()
 	}
