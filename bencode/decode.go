@@ -459,12 +459,7 @@ func (d *Decoder) parseDict(v reflect.Value) error {
 		// now we need to actually parse it
 		if df.Type == nil {
 			// Discard the value, there's nowhere to put it.
-			var if_ interface{}
-			if_, ok = d.parseValueInterface()
-			if if_ == nil {
-				return fmt.Errorf("error parsing value for key %q", keyValue)
-			}
-			if !ok {
+			if !d.skipValue() {
 				return fmt.Errorf("missing value for key %q", keyValue)
 			}
 			continue
@@ -521,8 +516,7 @@ func (d *Decoder) parseList(v reflect.Value) error {
 				break
 			}
 		} else {
-			_, ok := d.parseValueInterface()
-			if !ok {
+			if !d.skipValue() {
 				break
 			}
 		}
@@ -598,6 +592,13 @@ func (d *Decoder) readOneValue() bool {
 	}
 
 	return true
+}
+
+// Reads a value that isn't wanted. Building it as Go values would take many times its encoded size.
+// Returns false at the end of the container.
+func (d *Decoder) skipValue() bool {
+	d.buf.Reset()
+	return d.readOneValue()
 }
 
 func (d *Decoder) parseUnmarshaler(v reflect.Value) bool {
