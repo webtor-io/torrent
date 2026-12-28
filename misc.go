@@ -92,9 +92,9 @@ func torrentRequestOffset(torrentLength, pieceSize int64, r Request) (off int64)
 // maxInfoPieces caps the number of pieces a v2 info may imply. A v2 file tree declares file
 // lengths, not a hash per piece, so without a cap a ~150-byte info can claim a petabyte-scale file
 // and make setInfo allocate for billions of pieces. v1 needs no cap: every piece costs a 20-byte
-// hash in the info itself. A Piece is 288 bytes here, so at 1<<20 the backing []Piece stays under
-// 300 MiB while still allowing, for example, a 1 TiB torrent at 1 MiB pieces or 16 TiB at 16 MiB
-// pieces. It is a tunable policy limit, not a protocol one.
+// hash in the info itself. At 1<<20 a Torrent takes about 400 MB, while a 1 TiB torrent at 1 MiB
+// pieces or 16 TiB at 16 MiB pieces is still allowed. It is a tunable policy limit, not a protocol
+// one.
 const maxInfoPieces = 1 << 20
 
 // maxPieceLength caps the piece length so that offsets within a piece fit the 32-bit peer protocol
@@ -198,6 +198,14 @@ func validateInfo(info *metainfo.Info) error {
 			if (v1Total+info.PieceLength-1)/info.PieceLength != numPieces {
 				return fmt.Errorf("hybrid info v1 file lengths span %v pieces, not %v",
 					(v1Total+info.PieceLength-1)/info.PieceLength, numPieces)
+			}
+			// The same panic if v1 ends before v2 does within the last piece.
+			var v2End int64
+			for fi := range info.UpvertedFilesIter() {
+				v2End = max(v2End, fi.TorrentOffset+fi.Length)
+			}
+			if v1Total < v2End {
+				return fmt.Errorf("hybrid info v1 files end at %v, before the v2 files at %v", v1Total, v2End)
 			}
 		}
 	}

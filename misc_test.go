@@ -138,6 +138,14 @@ func TestValidateInfoRejectsMalformed(t *testing.T) {
 			"overflows",
 		},
 		{
+			// Both have one piece, but its v1 length is shorter than the v2 one.
+			"hybrid v1 ends before v2",
+			metainfo.Info{MetaVersion: 2, Name: "x", PieceLength: 16384, Length: 100, Pieces: make([]byte, 20), FileTree: metainfo.FileTree{
+				Dir: map[string]metainfo.FileTree{"x": {File: metainfo.FileTreeFile{Length: 200, PiecesRoot: valid32}}},
+			}},
+			"before the v2 files",
+		},
+		{
 			"v2 zero piece length",
 			metainfo.Info{MetaVersion: 2, Name: "x", PieceLength: 0, FileTree: metainfo.FileTree{
 				Dir: map[string]metainfo.FileTree{"a": {File: metainfo.FileTreeFile{Length: 0}}},
