@@ -179,7 +179,12 @@ func (t *Torrent) addReader(r *reader) {
 
 func (t *Torrent) deleteReader(r *reader) {
 	delete(t.readers, r)
-	t.readersChanged()
+	// Removing a reader can only change priorities in the piece range that
+	// reader previously covered. Recalculating every piece is particularly
+	// expensive for large torrents and stalls all client activity while the
+	// client lock is held.
+	t.updateReaderPieces()
+	t.updatePiecePriorities(r.pieces.begin, r.pieces.end, "Torrent.deleteReader")
 }
 
 // Raise the priorities of pieces in the range [begin, end) to at least Normal
