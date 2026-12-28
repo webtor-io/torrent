@@ -1169,8 +1169,17 @@ func (c *PeerConn) onReadExtendedMsg(id pp.ExtensionNumber, payload []byte) (err
 				return fmt.Errorf("setting metadata size to %d: %w", d.MetadataSize, err)
 			}
 			if c.peerMetadataSize != d.MetadataSize {
+				first := c.peerMetadataSize == 0
 				delete(t.partialMetadata, metadataKey{c.peerMetadataSize, c})
 				c.peerMetadataSize = d.MetadataSize
+				if first {
+					// Someone has the metadata now. Peers that didn't when they connected may too.
+					for other := range t.conns {
+						if other.peerMetadataSize == 0 {
+							other.requestPendingMetadata()
+						}
+					}
+				}
 			}
 		}
 		c.requestPendingMetadata()

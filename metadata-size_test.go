@@ -263,6 +263,32 @@ func TestMetadataFromPeersWithHalf(t *testing.T) {
 	}
 }
 
+// A peer that got the metadata after it connected is asked again once another one has it.
+func TestMetadataFromPeerThatGotItLater(t *testing.T) {
+	infoBytes := infoBytesForTesting(t, 1)
+	cl := newTestingClient(t)
+	ih := metainfo.HashBytes(infoBytes)
+	tt, _ := cl.AddTorrentInfoHash(ih)
+	asked := make(chan struct{}, 1)
+	var hasInfo atomic.Bool
+	metadataTestPeer{size: len(infoBytes), noClaim: true, serve: func(int) []byte {
+		if hasInfo.Load() {
+			return infoBytes
+		}
+		asked <- struct{}{}
+		return []byte{}
+	}}.connect(t, cl, ih, 1)
+	<-asked
+	time.Sleep(50 * time.Millisecond)
+	hasInfo.Store(true)
+	metadataTestPeer{size: len(infoBytes), serve: func(int) []byte { return nil }}.connect(t, cl, ih, 2)
+	select {
+	case <-tt.GotInfo():
+	case <-time.After(5 * time.Second):
+		t.Fatal("no info")
+	}
+}
+
 // A peer that only sends bad metadata isn't asked forever.
 func TestBadMetadataPeerDropped(t *testing.T) {
 	cl := newTestingClient(t)
