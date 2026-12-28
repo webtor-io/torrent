@@ -1684,6 +1684,11 @@ func (cl *Client) AddTorrent(mi *metainfo.MetaInfo) (T *Torrent, err error) {
 	if err != nil {
 		return
 	}
+	if ts.InfoHash.IsZero() {
+		// AddTorrentOpt would panic. Upstream takes them since #1090.
+		err = errors.New("v2-only torrents can only be added by their short infohash")
+		return
+	}
 	T, _, err = cl.AddTorrentSpec(ts)
 	return
 }
