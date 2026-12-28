@@ -92,10 +92,10 @@ func torrentRequestOffset(torrentLength, pieceSize int64, r Request) (off int64)
 // maxInfoPieces caps the number of pieces a v2 info may imply. A v2 file tree declares file
 // lengths, not a hash per piece, so without a cap a ~150-byte info can claim a petabyte-scale file
 // and make setInfo allocate for billions of pieces. v1 needs no cap: every piece costs a 20-byte
-// hash in the info itself. At 1<<24 the backing []Piece stays under 256 MiB (16 bytes each) while
-// still allowing, for example, a 4 TiB torrent at 256 KiB pieces or 256 TiB at 16 MiB pieces, far
-// beyond any real torrent. It is a tunable policy limit, not a protocol one.
-const maxInfoPieces = 1 << 24
+// hash in the info itself. A Piece is 288 bytes here, so at 1<<20 the backing []Piece stays under
+// 300 MiB while still allowing, for example, a 1 TiB torrent at 1 MiB pieces or 16 TiB at 16 MiB
+// pieces. It is a tunable policy limit, not a protocol one.
+const maxInfoPieces = 1 << 20
 
 // maxPieceLength caps the piece length so that offsets within a piece fit the 32-bit peer protocol
 // integers used for chunk arithmetic. Real torrents use far smaller pieces.
@@ -114,6 +114,12 @@ const (
 	maxFileTreePathCostPerNode = 16
 	fileTreePathCostAllowance  = 4 << 20
 )
+
+// ValidateInfo reports whether a Torrent would accept the info. Use it before relying on an info
+// from an untrusted source, such as for its number of pieces.
+func ValidateInfo(info *metainfo.Info) error {
+	return validateInfo(info)
+}
 
 func validateInfo(info *metainfo.Info) error {
 	// A negative piece length later reaches Piece.V1Length, which panics.
@@ -211,6 +217,13 @@ func validateInfo(info *metainfo.Info) error {
 		if int((info.TotalLength()+info.PieceLength-1)/info.PieceLength) != info.NumPieces() {
 			return errors.New("piece count and file lengths are at odds")
 		}
+	}
+	// Chunks are numbered through the whole torrent with a RequestIndex. If that wraps, requests for
+	// one piece are taken for another's. Half its range is 32 TiB, and leaves room for rounding ends
+	// up, as for webseed requests.
+	chunksPerPiece := (info.PieceLength + defaultChunkSize - 1) / defaultChunkSize
+	if int64(info.NumPieces())*chunksPerPiece > math.MaxInt32 {
+		return fmt.Errorf("%v pieces of length %v have too many chunks", info.NumPieces(), info.PieceLength)
 	}
 	return nil
 }

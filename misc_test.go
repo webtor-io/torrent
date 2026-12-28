@@ -216,6 +216,25 @@ func TestValidateInfoRejectsMalformed(t *testing.T) {
 			metainfo.Info{Name: "x", PieceLength: 0, Pieces: make([]byte, 40)},
 			"zero piece length",
 		},
+		{
+			"v1 more chunks than request indexes",
+			metainfo.Info{Name: "x", PieceLength: 1 << 30, Length: (1<<15) << 30, Pieces: make([]byte, (1<<15)*20)},
+			"too many chunks",
+		},
+		{
+			"v2 more chunks than request indexes",
+			metainfo.Info{MetaVersion: 2, Name: "x", PieceLength: 1 << 30, FileTree: metainfo.FileTree{
+				Dir: map[string]metainfo.FileTree{"a": {File: metainfo.FileTreeFile{Length: (1<<15) << 30, PiecesRoot: valid32}}},
+			}},
+			"too many chunks",
+		},
+		{
+			"v2 file tree just over the piece limit",
+			metainfo.Info{MetaVersion: 2, Name: "x", PieceLength: 1 << 14, FileTree: metainfo.FileTree{
+				Dir: map[string]metainfo.FileTree{"a": {File: metainfo.FileTreeFile{Length: (1<<20 + 1) << 14, PiecesRoot: valid32}}},
+			}},
+			"implies more than",
+		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			err := validateInfo(&c.info)
@@ -245,6 +264,11 @@ func TestValidateInfoAcceptsWellFormed(t *testing.T) {
 			// An empty torrent has no content and no pieces, so a zero piece length is fine here.
 			"v1 empty torrent with zero piece length",
 			metainfo.Info{Name: "x", PieceLength: 0},
+		},
+		{
+			// 12 TiB, more than any torrent we've seen.
+			"v1 large",
+			metainfo.Info{Name: "x", PieceLength: 1 << 24, Length: 750_000 << 24, Pieces: make([]byte, 750_000*20)},
 		},
 		{
 			"hybrid single piece",
