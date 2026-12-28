@@ -1243,7 +1243,7 @@ func (t *Torrent) offsetRequest(off int64) (req Request, ok bool) {
 	// v2 pieces at the end of a file can be short, and the offsets up to the next piece hold no
 	// data.
 	pieceLength := t.pieceLength(pieceIndex(req.Index))
-	if req.Begin >= pieceLength {
+	if off-int64(req.Index)*t.info.PieceLength >= int64(pieceLength) {
 		return Request{}, false
 	}
 	req.Length = min(req.Length, pieceLength-req.Begin)

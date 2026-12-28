@@ -60,3 +60,21 @@ func TestCacheLength_V1IsTheSum(t *testing.T) {
 		t.Fatalf("length = %d, want 30", got)
 	}
 }
+
+// The offsets between the end of a v2 file and the next piece hold no data. One of those in the
+// file's last chunk used to give that chunk, which ends before it, and Reader.available went over it
+// again and again with the client locked.
+func TestOffsetRequest_V2Padding(t *testing.T) {
+	tor := &Torrent{info: v2Info(), chunkSize: 4}
+	tor.cacheLength()
+	tor.initFiles()
+	tor.makePieces()
+	for off := range tor.length() {
+		req, ok := tor.offsetRequest(off)
+		if want := off < 10 || off >= 16; ok != want {
+			t.Errorf("offsetRequest(%d) ok = %v, want %v", off, ok, want)
+		} else if ok && (off < tor.requestOffset(req) || off >= tor.requestOffset(req)+int64(req.Length)) {
+			t.Errorf("offsetRequest(%d) = %+v, which doesn't contain it", off, req)
+		}
+	}
+}
