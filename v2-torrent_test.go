@@ -163,3 +163,25 @@ func TestAddV2OnlyMetaInfo(t *testing.T) {
 	_, err := cl.AddTorrent(&metainfo.MetaInfo{InfoBytes: torrent.infoBytes})
 	qt.Check(t, qt.ErrorMatches(err, "v2-only torrents .*"))
 }
+
+// A reader of the whole torrent waited forever for the padding after a file.
+func TestTorrentReaderStopsAtV2Padding(t *testing.T) {
+	cfg := TestingConfig(t)
+	torrent := makeV2TestTorrent(t, cfg.DataDir, 1<<14, map[string][]byte{"a": {1, 2, 3}, "b": {4}})
+	cl, err := NewClient(cfg)
+	qt.Assert(t, qt.IsNil(err))
+	defer cl.Close()
+	tt := torrent.addTo(t, cl)
+	tt.VerifyData()
+	r := tt.NewReader()
+	defer r.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	r.SetContext(ctx)
+	got, err := io.ReadAll(r)
+	qt.Check(t, qt.ErrorIs(err, io.ErrUnexpectedEOF))
+	qt.Check(t, qt.DeepEquals(got, []byte{1, 2, 3}))
+	n, err := r.Read(nil)
+	qt.Check(t, qt.IsNil(err))
+	qt.Check(t, qt.Equals(n, 0))
+}

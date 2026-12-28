@@ -230,9 +230,15 @@ func (r *reader) waitAvailable(
 	for {
 		t.cl.rLock()
 		avail = r.available(pos, wanted)
+		_, haveData := t.offsetRequest(r.offset + pos)
 		readerCond := t.piece(int((r.offset + pos) / t.info.PieceLength)).readerCond.Signaled()
 		t.cl.rUnlock()
 		if avail != 0 {
+			return
+		}
+		if !haveData && wanted != 0 {
+			// Padding between v2 files, for a reader of the whole torrent. Nothing will arrive.
+			err = io.ErrUnexpectedEOF
 			return
 		}
 		var dontWait <-chan struct{}
