@@ -585,6 +585,31 @@ func (cn *PeerConn) peerSentHaveNone() error {
 	return nil
 }
 
+// Handles the size that the peer claims for the metadata, in a handshake or with a piece. It may not
+// have known it at first, or only one that another peer told it.
+func (c *PeerConn) setPeerMetadataSize(size int) error {
+	if size == c.peerMetadataSize {
+		return nil
+	}
+	if err := checkMetadataSize(size); err != nil {
+		return fmt.Errorf("setting metadata size to %d: %w", size, err)
+	}
+	first := c.peerMetadataSize == 0
+	delete(c.t.partialMetadata, metadataKey{c.peerMetadataSize, c})
+	c.peerMetadataSize = size
+	if first {
+		// It may have ignored the request for the first piece.
+		clear(c.metadataRequests)
+		// Someone has the metadata now. Peers that didn't when they connected may too.
+		for other := range c.t.conns {
+			if other.peerMetadataSize == 0 {
+				other.requestPendingMetadata()
+			}
+		}
+	}
+	return nil
+}
+
 // Asks again for the metadata pieces that the peer rejected, once it has answered all requests. Some
 // peers only take so many at a time. It has to have sent a piece too, or this could go on forever.
 func (c *PeerConn) retryMetadataRequests() {
@@ -1165,21 +1190,8 @@ func (c *PeerConn) onReadExtendedMsg(id pp.ExtensionNumber, payload []byte) (err
 			c.PeerExtensionIDs[name] = id
 		}
 		if d.MetadataSize != 0 {
-			if err = checkMetadataSize(d.MetadataSize); err != nil {
-				return fmt.Errorf("setting metadata size to %d: %w", d.MetadataSize, err)
-			}
-			if c.peerMetadataSize != d.MetadataSize {
-				first := c.peerMetadataSize == 0
-				delete(t.partialMetadata, metadataKey{c.peerMetadataSize, c})
-				c.peerMetadataSize = d.MetadataSize
-				if first {
-					// Someone has the metadata now. Peers that didn't when they connected may too.
-					for other := range t.conns {
-						if other.peerMetadataSize == 0 {
-							other.requestPendingMetadata()
-						}
-					}
-				}
+			if err = c.setPeerMetadataSize(d.MetadataSize); err != nil {
+				return err
 			}
 		}
 		c.requestPendingMetadata()

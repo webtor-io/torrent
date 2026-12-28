@@ -21,10 +21,12 @@ import (
 
 type metadataTestPeer struct {
 	size int
-	// Leaves the size out of its handshake.
-	noClaim bool
+	// Sizes to claim instead in the handshake, and in one more after each request that got no answer.
+	claims []int
 	// Returns the data for a piece, nil for no answer, or empty for a reject.
 	serve func(piece int) []byte
+	// Sends each piece twice.
+	twice bool
 	// Closes the conn after sending this many pieces, if not 0.
 	closeAfter int
 }
@@ -36,18 +38,22 @@ func (p metadataTestPeer) connect(t *testing.T, cl *Client, ih metainfo.Hash, id
 	t.Cleanup(func() { c.Close() })
 	_, err = pp.Handshake(context.Background(), c, &ih, [20]byte{id}, pp.NewPeerExtensionBytes(pp.ExtensionBitLtep, pp.ExtensionBitFast))
 	qt.Assert(t, qt.IsNil(err))
-	claim := p.size
-	if p.noClaim {
-		claim = 0
+	claims := p.claims
+	if claims == nil {
+		claims = []int{p.size}
 	}
-	_, err = c.Write(append(pp.Message{
-		Type: pp.Extended,
-		ExtendedPayload: bencode.MustMarshal(pp.ExtendedHandshakeMessage{
-			M:            map[pp.ExtensionName]pp.ExtensionNumber{pp.ExtensionNameMetadata: 1},
-			MetadataSize: claim,
-		}),
-	}.MustMarshalBinary(), pp.Message{Type: pp.HaveNone}.MustMarshalBinary()...))
-	qt.Assert(t, qt.IsNil(err))
+	writeHandshake := func() {
+		c.Write(pp.Message{
+			Type: pp.Extended,
+			ExtendedPayload: bencode.MustMarshal(pp.ExtendedHandshakeMessage{
+				M:            map[pp.ExtensionName]pp.ExtensionNumber{pp.ExtensionNameMetadata: 1},
+				MetadataSize: claims[0],
+			}),
+		}.MustMarshalBinary())
+		claims = claims[1:]
+	}
+	writeHandshake()
+	c.Write(pp.Message{Type: pp.HaveNone}.MustMarshalBinary())
 	closed := make(chan struct{})
 	go func() {
 		defer close(closed)
@@ -72,13 +78,16 @@ func (p metadataTestPeer) connect(t *testing.T, cl *Client, ih metainfo.Hash, id
 			bencode.Unmarshal(m.ExtendedPayload, &req)
 			data := p.serve(req.Piece)
 			if data == nil {
+				if len(claims) != 0 {
+					writeHandshake()
+				}
 				continue
 			}
 			msgType := pp.DataMetadataExtensionMsgType
 			if len(data) == 0 {
 				msgType = pp.RejectMetadataExtensionMsgType
 			}
-			c.Write(pp.Message{
+			msg := pp.Message{
 				Type:       pp.Extended,
 				ExtendedID: metadataId,
 				ExtendedPayload: append(bencode.MustMarshal(pp.ExtendedMetadataRequestMsg{
@@ -86,7 +95,11 @@ func (p metadataTestPeer) connect(t *testing.T, cl *Client, ih metainfo.Hash, id
 					TotalSize: p.size,
 					Type:      msgType,
 				}), data...),
-			}.MustMarshalBinary())
+			}.MustMarshalBinary()
+			if p.twice {
+				msg = append(msg, msg...)
+			}
+			c.Write(msg)
 			if len(data) != 0 {
 				sent++
 			}
@@ -199,7 +212,18 @@ func TestMetadataFromUnreliablePeers(t *testing.T) {
 		"leave early, after one with a wrong size": {
 			{size: 2 * piece, serve: func(int) []byte { return make([]byte, piece) }, closeAfter: 1}, leavesEarly,
 		},
-		"no size": {{size: size, serve: serve, noClaim: true}},
+		"no size":               {{size: size, serve: serve, claims: []int{0}}},
+		"a wrong size at first": {{size: size, serve: serve, claims: []int{2 * piece}}},
+		"no size and no answer at first": {{size: size, claims: []int{0, size}, serve: func() func(int) []byte {
+			asked := false
+			return func(i int) []byte {
+				if !asked {
+					asked = true
+					return nil
+				}
+				return serve(i)
+			}
+		}()}},
 		"rejects all but one at first": {{size: size, serve: func() func(int) []byte {
 			rejected := map[int]bool{0: true}
 			return func(i int) []byte {
@@ -271,7 +295,7 @@ func TestMetadataFromPeerThatGotItLater(t *testing.T) {
 	tt, _ := cl.AddTorrentInfoHash(ih)
 	asked := make(chan struct{}, 1)
 	var hasInfo atomic.Bool
-	metadataTestPeer{size: len(infoBytes), noClaim: true, serve: func(int) []byte {
+	metadataTestPeer{size: len(infoBytes), claims: []int{0}, serve: func(int) []byte {
 		if hasInfo.Load() {
 			return infoBytes
 		}
@@ -284,6 +308,26 @@ func TestMetadataFromPeerThatGotItLater(t *testing.T) {
 	metadataTestPeer{size: len(infoBytes), serve: func(int) []byte { return nil }}.connect(t, cl, ih, 2)
 	select {
 	case <-tt.GotInfo():
+	case <-time.After(5 * time.Second):
+		t.Fatal("no info")
+	}
+}
+
+// If we ask a peer again that didn't answer, it may answer both requests.
+func TestMetadataPiecesSentTwice(t *testing.T) {
+	const piece = 1 << 14
+	infoBytes := infoBytesForTesting(t, 3)
+	size := len(infoBytes)
+	cl := newTestingClient(t)
+	ih := metainfo.HashBytes(infoBytes)
+	tt, _ := cl.AddTorrentInfoHash(ih)
+	closed := metadataTestPeer{size: size, twice: true, serve: func(i int) []byte {
+		return infoBytes[i*piece : min(size, (i+1)*piece)]
+	}}.connect(t, cl, ih, 1)
+	select {
+	case <-tt.GotInfo():
+	case <-closed:
+		t.Fatal("dropped")
 	case <-time.After(5 * time.Second):
 		t.Fatal("no info")
 	}

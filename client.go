@@ -1338,22 +1338,16 @@ func (cl *Client) gotMetadataExtensionMsg(payload []byte, t *Torrent, c *PeerCon
 	case pp.DataMetadataExtensionMsgType:
 		c.modifyRelevantConnStats(add(1, func(cs *ConnStats) *Count { return &cs.MetadataChunksRead }))
 		if !c.requestedMetadataPiece(piece) {
-			return fmt.Errorf("got unexpected piece %d", piece)
+			// We may have asked twice, see setPeerMetadataSize.
+			return nil
 		}
 		c.metadataRequests[piece] = false
 		begin := len(payload) - d.PieceSize()
 		if begin < 0 || begin >= len(payload) {
 			return fmt.Errorf("data has bad offset in payload: %d", begin)
 		}
-		if c.peerMetadataSize == 0 {
-			if err = checkMetadataSize(d.TotalSize); err != nil {
-				return fmt.Errorf("setting metadata size to %d: %w", d.TotalSize, err)
-			}
-			c.peerMetadataSize = d.TotalSize
-		}
-		if d.TotalSize != c.peerMetadataSize {
-			c.protocolLogger.Levelf(log.Debug, "ignoring metadata piece for total size %v", d.TotalSize)
-			return nil
+		if err = c.setPeerMetadataSize(d.TotalSize); err != nil {
+			return err
 		}
 		c.lastUsefulChunkReceived = time.Now()
 		if err = t.gotMetadataPiece(c, piece, payload[begin:]); err != nil {
