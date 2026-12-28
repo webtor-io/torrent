@@ -78,6 +78,22 @@ func TestValidateInfoMissingV2Root(t *testing.T) {
 	}
 }
 
+// An empty file at the end gets the offset of a piece that doesn't exist, and v1 has no reason to
+// pad the one before it.
+func TestValidateInfoHybridEmptyLastFile(t *testing.T) {
+	err := validateInfo(&metainfo.Info{
+		MetaVersion: 2, Name: "x", PieceLength: 1 << 14, Pieces: make([]byte, 20),
+		Files: []metainfo.FileInfo{{Length: 100, Path: []string{"a"}}, {Path: []string{"b"}}},
+		FileTree: metainfo.FileTree{Dir: map[string]metainfo.FileTree{
+			"a": {File: metainfo.FileTreeFile{Length: 100, PiecesRoot: strings.Repeat("x", 32)}},
+			"b": {},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestValidateInfoValidV2(t *testing.T) {
 	valid32 := strings.Repeat("x", 32)
 	info := metainfo.Info{

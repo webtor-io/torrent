@@ -202,7 +202,10 @@ func validateInfo(info *metainfo.Info) error {
 			// The same panic if v1 ends before v2 does within the last piece.
 			var v2End int64
 			for fi := range info.UpvertedFilesIter() {
-				v2End = max(v2End, fi.TorrentOffset+fi.Length)
+				// Empty files are in no piece. They get the next piece's offset.
+				if fi.Length != 0 {
+					v2End = fi.TorrentOffset + fi.Length
+				}
 			}
 			if v1Total < v2End {
 				return fmt.Errorf("hybrid info v1 files end at %v, before the v2 files at %v", v1Total, v2End)
