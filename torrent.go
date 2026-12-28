@@ -3582,19 +3582,27 @@ func (t *Torrent) handleReceivedUtHolepunchMsg(msg utHolepunch.Msg, sender *Peer
 		holepunchAddr := msg.AddrPort
 		t.logger.Printf("got holepunch connect request for %v from %p", holepunchAddr, sender)
 		// Connects skip the dial rate limiter so the punch is timely, and any peer can send them
-		// for any address. Respect the half-open limits so a peer can't make us dial without bound.
-		if len(t.halfOpen) >= t.cl.config.HalfOpenConnsPerTorrent ||
-			t.cl.numHalfOpen >= t.cl.config.TotalHalfOpenConns {
+		// for any address. Bound the attempts so a peer can't make us dial without end: one at a
+		// time per address, and half as many again as the half-open limits allow. They don't share
+		// those limits. With peers waiting, openNewConns takes every free slot at once, also the one
+		// of the failed dial we asked for the rendezvous after, and the connect would find none.
+		holepunchAttempts := 0
+		for addr, attempts := range t.halfOpen {
+			for _, attempt := range attempts {
+				if attempt.Source != PeerSourceUtHolepunch {
+					continue
+				}
+				if addr == holepunchAddr.String() {
+					torrent.Add("holepunch connects dropped for pending attempt", 1)
+					return nil
+				}
+				holepunchAttempts++
+			}
+		}
+		if holepunchAttempts >= (t.cl.config.HalfOpenConnsPerTorrent+1)/2 ||
+			t.cl.numHalfOpen >= t.cl.config.TotalHalfOpenConns*3/2 {
 			torrent.Add("holepunch connects dropped at half-open limit", 1)
 			return nil
-		}
-		// t.halfOpen counts addresses, not attempts, and an attempt is added for each connect we act
-		// on. One at a time per address, so repeats can't fill the client's half-open limit.
-		for _, attempt := range t.halfOpen[holepunchAddr.String()] {
-			if attempt.Source == PeerSourceUtHolepunch {
-				torrent.Add("holepunch connects dropped for pending attempt", 1)
-				return nil
-			}
 		}
 		if !peerMayDirectDialTo(sender.bannableAddr, holepunchAddr.Addr()) {
 			torrent.Add("holepunch connects dropped for address scope", 1)

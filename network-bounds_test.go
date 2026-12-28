@@ -362,8 +362,12 @@ func TestPeerExtensionNamesBounded(t *testing.T) {
 // Any peer can send ut_holepunch connects for any address, and they skip the dial rate limiter.
 func TestHolepunchConnectRespectsHalfOpenLimit(t *testing.T) {
 	cfg := TestingConfig(t)
-	cfg.HalfOpenConnsPerTorrent = 2
+	cfg.HalfOpenConnsPerTorrent = 4
 	tt, c := newNetworkBoundsTestConn(t, cfg, true)
+	// Ordinary dials at their limit don't keep a connect out.
+	for i := range byte(cfg.HalfOpenConnsPerTorrent) {
+		tt.addHalfOpen(fmt.Sprintf("192.0.2.%v:2", i+1), &PeerInfo{})
+	}
 	for i := range 10 {
 		err := tt.handleReceivedUtHolepunchMsg(utHolepunch.Msg{
 			MsgType:  utHolepunch.Connect,
@@ -371,7 +375,7 @@ func TestHolepunchConnectRespectsHalfOpenLimit(t *testing.T) {
 		}, c)
 		qt.Assert(t, qt.IsNil(err))
 	}
-	qt.Check(t, qt.Equals(len(tt.halfOpen), 2))
+	qt.Check(t, qt.Equals(len(tt.halfOpen), 4+2))
 }
 
 // Peers choose their reserved bytes freely, and each distinct value was a new expvar key.
