@@ -384,3 +384,17 @@ func TestReservedBytesExpvarBounded(t *testing.T) {
 	qt.Check(t, qt.Equals(len(m.keys), maxBoundedExpvarMapKeys))
 	qt.Check(t, qt.Equals(m.Get("other").String(), "10"))
 }
+
+// Repeated connects for one address count as one against the per-torrent limit, so they mustn't each
+// take one of the client's half-open slots.
+func TestHolepunchConnectOneAttemptPerAddr(t *testing.T) {
+	tt, c := newNetworkBoundsTestConn(t, TestingConfig(t), true)
+	for range 10 {
+		err := tt.handleReceivedUtHolepunchMsg(utHolepunch.Msg{
+			MsgType:  utHolepunch.Connect,
+			AddrPort: netip.MustParseAddrPort("192.0.2.1:1"),
+		}, c)
+		qt.Assert(t, qt.IsNil(err))
+	}
+	qt.Check(t, qt.Equals(tt.cl.numHalfOpen, 1))
+}

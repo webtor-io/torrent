@@ -3570,6 +3570,14 @@ func (t *Torrent) handleReceivedUtHolepunchMsg(msg utHolepunch.Msg, sender *Peer
 			torrent.Add("holepunch connects dropped at half-open limit", 1)
 			return nil
 		}
+		// t.halfOpen counts addresses, not attempts, and an attempt is added for each connect we act
+		// on. One at a time per address, so repeats can't fill the client's half-open limit.
+		for _, attempt := range t.halfOpen[holepunchAddr.String()] {
+			if attempt.Source == PeerSourceUtHolepunch {
+				torrent.Add("holepunch connects dropped for pending attempt", 1)
+				return nil
+			}
+		}
 		if !peerMayDirectDialTo(sender.bannableAddr, holepunchAddr.Addr()) {
 			torrent.Add("holepunch connects dropped for address scope", 1)
 			return nil
