@@ -338,6 +338,15 @@ func TestMetadataPiecesLimit(t *testing.T) {
 	qt.Check(t, qt.IsFalse(good.closed.IsSet()))
 	qt.Check(t, qt.IsTrue(len(tt.conns) < 11))
 	qt.Check(t, qt.IsNil(tt.partialMetadata[metadataKey{size: piece + 1}]))
+	// Nor by claiming another size for each piece.
+	c := newConn(0)
+	for i := range 100 {
+		c.peerMetadataSize = 1000*piece + i + 1
+		qt.Assert(t, qt.IsNil(tt.gotMetadataPiece(c, 1000, make([]byte, i+1))))
+	}
+	qt.Check(t, qt.IsTrue(len(tt.partialMetadata) <= 2*len(tt.conns)+10), qt.Commentf("%v", len(tt.partialMetadata)))
+	qt.Check(t, qt.IsFalse(good.closed.IsSet()))
+	qt.Check(t, qt.IsFalse(c.closed.IsSet()))
 	// What was put together for a conn alone goes with it.
 	tt.metadataPerConn = true
 	qt.Assert(t, qt.IsNil(tt.gotMetadataPiece(good, 0, message[:piece])))

@@ -1901,7 +1901,9 @@ func (t *Torrent) limitPartialMetadata() {
 		for _, partial := range t.partialMetadata {
 			total += partial.have
 		}
-		if total <= maxPartialMetadata {
+		// A conn has at most two. The rest are for sizes that no conn claims any more, and can have next
+		// to nothing in them.
+		if total <= maxPartialMetadata && len(t.partialMetadata) <= 2*len(t.conns)+10 {
 			return
 		}
 		claims := make(map[int]int)
