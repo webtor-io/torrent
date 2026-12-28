@@ -1,6 +1,7 @@
 package metainfo
 
 import (
+	"crypto/sha256"
 	"fmt"
 
 	"github.com/anacrolix/torrent/merkle"
@@ -11,8 +12,7 @@ func ValidatePieceLayers(
 	fileTree *FileTree,
 	pieceLength int64,
 ) (err error) {
-	// Same limits as the client's validateInfo. HashForPiecePad allocates one hash per block, and
-	// merkle.Root panics on a piece length that is not a power of two.
+	// Same limits as the client's validateInfo.
 	if pieceLength < merkle.BlockSize || pieceLength > 1<<30 || pieceLength&(pieceLength-1) != 0 {
 		return fmt.Errorf("invalid v2 piece length %v", pieceLength)
 	}
@@ -53,8 +53,10 @@ func ValidatePieceLayers(
 // Returns the padding hash for the hash layer corresponding to a piece. It can't be zero because
 // that's the bottom-most layer (the hashes for the smallest blocks).
 func HashForPiecePad(pieceLength int64) (hash [32]byte) {
-	// This should be a power of two, and probably checked elsewhere.
-	blocksPerPiece := pieceLength / (1 << 14)
-	blockHashes := make([][32]byte, blocksPerPiece)
-	return merkle.Root(blockHashes)
+	// This should be a power of two, and probably checked elsewhere. All the nodes of a layer are the
+	// same, so one hash per layer will do.
+	for blocks := pieceLength / merkle.BlockSize; blocks > 1; blocks /= 2 {
+		hash = sha256.Sum256(append(hash[:], hash[:]...))
+	}
+	return
 }

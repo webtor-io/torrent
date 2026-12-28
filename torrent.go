@@ -450,6 +450,15 @@ func (t *Torrent) makePieces() {
 	}
 }
 
+func (t *Torrent) haveV2Hashes(f *File) bool {
+	for i := f.BeginPieceIndex(); i < f.EndPieceIndex(); i++ {
+		if !t.piece(i).hashV2.Ok {
+			return false
+		}
+	}
+	return true
+}
+
 func (t *Torrent) addPieceLayersLocked(layers map[string]string) (errs []error) {
 	if layers == nil {
 		return
@@ -462,6 +471,11 @@ files:
 		if !f.piecesRoot.Ok {
 			err := fmt.Errorf("no piece root set for file %v", f)
 			errs = append(errs, err)
+			continue files
+		}
+		if t.haveV2Hashes(f) {
+			// Adding a torrent again gets here, don't go through all its layers with the client
+			// locked each time.
 			continue files
 		}
 		compactLayer, ok := layers[string(f.piecesRoot.Value[:])]

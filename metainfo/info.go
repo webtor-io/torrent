@@ -130,7 +130,7 @@ func (info *Info) GeneratePieces(open func(fi FileInfo) (io.ReadCloser, error)) 
 }
 
 func (info *Info) TotalLength() (ret int64) {
-	for _, fi := range info.UpvertedFiles() {
+	for fi := range info.UpvertedFilesIter() {
 		ret += fi.Length
 	}
 	return
