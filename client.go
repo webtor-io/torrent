@@ -1580,6 +1580,11 @@ type AddTorrentOpts struct {
 // Add or merge a torrent spec. Returns new if the torrent wasn't already in the client. See also
 // Torrent.MergeSpec.
 func (cl *Client) AddTorrentSpec(spec *TorrentSpec) (t *Torrent, new bool, err error) {
+	if spec.InfoHash.IsZero() {
+		// AddTorrentOpt would panic. Upstream takes them since #1090.
+		err = errors.New("v2-only torrents can only be added by their short infohash")
+		return
+	}
 	t, new = cl.AddTorrentOpt(spec.AddTorrentOpts)
 	modSpec := *spec
 	// ChunkSize was already applied by adding a new Torrent, and MergeSpec disallows changing it.
@@ -1686,11 +1691,6 @@ func (cl *Client) AddMagnet(uri string) (T *Torrent, err error) {
 func (cl *Client) AddTorrent(mi *metainfo.MetaInfo) (T *Torrent, err error) {
 	ts, err := TorrentSpecFromMetaInfoErr(mi)
 	if err != nil {
-		return
-	}
-	if ts.InfoHash.IsZero() {
-		// AddTorrentOpt would panic. Upstream takes them since #1090.
-		err = errors.New("v2-only torrents can only be added by their short infohash")
 		return
 	}
 	T, _, err = cl.AddTorrentSpec(ts)

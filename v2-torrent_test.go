@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -161,6 +162,8 @@ func TestAddV2OnlyMetaInfo(t *testing.T) {
 	cl := newTestingClient(t)
 	torrent := makeV2TestTorrent(t, t.TempDir(), 1<<14, map[string][]byte{"a": {1}})
 	_, err := cl.AddTorrent(&metainfo.MetaInfo{InfoBytes: torrent.infoBytes})
+	qt.Check(t, qt.ErrorMatches(err, "v2-only torrents .*"))
+	_, err = cl.AddMagnet("magnet:?xt=urn:btmh:1220" + strings.Repeat("ab", 32))
 	qt.Check(t, qt.ErrorMatches(err, "v2-only torrents .*"))
 }
 
