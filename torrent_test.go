@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	g "github.com/anacrolix/generics"
 	"github.com/anacrolix/missinggo/v2"
@@ -181,7 +182,6 @@ func TestTorrentMetainfoIncompleteMetadata(t *testing.T) {
 
 	tt, _ := cl.AddTorrentInfoHash(ih)
 	assert.Nil(t, tt.Metainfo().InfoBytes)
-	assert.False(t, tt.haveAllMetadataPieces())
 
 	nc, err := net.Dial("tcp", fmt.Sprintf(":%d", cl.LocalPort()))
 	require.NoError(t, err)
@@ -197,30 +197,23 @@ func TestTorrentMetainfoIncompleteMetadata(t *testing.T) {
 
 	assert.EqualValues(t, 0, tt.metadataSize())
 
-	func() {
-		cl.lock()
-		defer cl.unlock()
-		go func() {
-			_, err = nc.Write(pp.Message{
-				Type:       pp.Extended,
-				ExtendedID: pp.HandshakeExtendedID,
-				ExtendedPayload: func() []byte {
-					d := map[string]interface{}{
-						"metadata_size": len(mi.InfoBytes),
-					}
-					b, err := bencode.Marshal(d)
-					if err != nil {
-						panic(err)
-					}
-					return b
-				}(),
-			}.MustMarshalBinary())
-			require.NoError(t, err)
-		}()
-		tt.metadataChanged.Wait()
-	}()
-	assert.Equal(t, make([]byte, len(mi.InfoBytes)), tt.metadataBytes)
-	assert.False(t, tt.haveAllMetadataPieces())
+	_, err = nc.Write(pp.Message{
+		Type:       pp.Extended,
+		ExtendedID: pp.HandshakeExtendedID,
+		ExtendedPayload: bencode.MustMarshal(map[string]interface{}{
+			"metadata_size": len(mi.InfoBytes),
+		}),
+	}.MustMarshalBinary())
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		cl.rLock()
+		defer cl.rUnlock()
+		for c := range tt.conns {
+			return c.peerMetadataSize == len(mi.InfoBytes)
+		}
+		return false
+	}, 5*time.Second, time.Millisecond)
+	assert.EqualValues(t, 0, tt.metadataSize())
 	assert.Nil(t, tt.Metainfo().InfoBytes)
 }
 

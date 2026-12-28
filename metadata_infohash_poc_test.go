@@ -39,17 +39,20 @@ func TestPocSetInfoBytesWrongBytesV1Only(t *testing.T) {
 }
 
 // Same check, through the exact path the ut_metadata handler uses (gotMetadataExtensionMsg ->
-// saveMetadataPiece -> maybeCompleteMetadata).
+// gotMetadataPiece).
 func TestPocUtMetadataPathWrongBytesV1Only(t *testing.T) {
 	cl, err := NewClient(TestingConfig(t))
 	qt.Assert(t, qt.IsNil(err))
 	defer cl.Close()
 	tt, _ := cl.AddTorrentInfoHash(greetingInfoHash())
 	b := forgedInfoBytes(t)
+	c := cl.newConnection(nil, newConnectionOpts{network: "test"})
+	c.setTorrent(tt)
+	c.peerMetadataSize = len(b)
 	cl.lock()
-	qt.Assert(t, qt.IsNil(tt.setMetadataSize(len(b))))
-	tt.saveMetadataPiece(0, b)
-	err = tt.maybeCompleteMetadata()
+	// The first time another peer's piece could have been the bad one.
+	qt.Check(t, qt.IsNil(tt.gotMetadataPiece(c, 0, b)))
+	err = tt.gotMetadataPiece(c, 0, b)
 	cl.unlock()
 	qt.Check(t, qt.IsNotNil(err))
 	qt.Check(t, qt.IsNil(tt.Info()))

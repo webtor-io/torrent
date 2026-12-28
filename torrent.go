@@ -151,14 +151,13 @@ type Torrent struct {
 	nameMu      sync.RWMutex
 	displayName string
 
-	// The bencoded bytes of the info dict. This is actively manipulated if
-	// the info bytes aren't initially available, and we try to fetch them
-	// from peers.
+	// The bencoded bytes of the info dict.
 	metadataBytes []byte
-	// Each element corresponds to the 16KiB metadata pieces. If true, we have
-	// received that piece.
-	metadataCompletedChunks []bool
-	metadataChanged         sync.Cond
+	// What peers sent of the metadata while we don't have the info.
+	partialMetadata map[metadataKey]*partialMetadata
+	// Metadata made from the pieces of several peers was bad. From then on each peer has to send all
+	// of it, so that we know who to blame.
+	metadataPerConn bool
 
 	// Closed when .Info is obtained. This could be chansync.SetOnce but we already have sync around
 	// IsSet from nameMu. Switching will probably only increase memory use.
@@ -388,39 +387,9 @@ func (t *Torrent) addPeer(p PeerInfo) (added bool) {
 	return
 }
 
-func (t *Torrent) invalidateMetadata() {
-	for i := 0; i < len(t.metadataCompletedChunks); i++ {
-		t.metadataCompletedChunks[i] = false
-	}
-	t.nameMu.Lock()
-	// Why the fuck would info be set?
-	panicif.NotNil(t.info)
-	t.nameMu.Unlock()
-}
-
-func (t *Torrent) saveMetadataPiece(index int, data []byte) {
-	if t.haveInfo() {
-		return
-	}
-	if index >= len(t.metadataCompletedChunks) {
-		t.logger.Printf("%s: ignoring metadata piece %d", t, index)
-		return
-	}
-	copy(t.metadataBytes[(1<<14)*index:], data)
-	t.metadataCompletedChunks[index] = true
-}
-
-func (t *Torrent) metadataPieceCount() int {
-	return (len(t.metadataBytes) + (1 << 14) - 1) / (1 << 14)
-}
-
 func (t *Torrent) haveMetadataPiece(piece int) bool {
-	if t.haveInfo() {
-		// Not (1<<14)*piece: the index comes from the peer, and the product can overflow.
-		return piece < t.metadataPieceCount()
-	} else {
-		return piece < len(t.metadataCompletedChunks) && t.metadataCompletedChunks[piece]
-	}
+	// Not (1<<14)*piece: the index comes from the peer, and the product can overflow.
+	return t.haveInfo() && piece < metadataPieceCount(len(t.metadataBytes))
 }
 
 func (t *Torrent) metadataSize() int {
@@ -691,7 +660,7 @@ func (t *Torrent) setInfoBytesLocked(b []byte) (err error) {
 		return
 	}
 	t.metadataBytes = b
-	t.metadataCompletedChunks = nil
+	t.partialMetadata = nil
 	if t.info != nil {
 		return nil
 	}
@@ -715,21 +684,6 @@ func (t *Torrent) setInfoUnlocked(info *metainfo.Info) (err error) {
 	return
 }
 
-func (t *Torrent) haveAllMetadataPieces() bool {
-	if t.haveInfo() {
-		return true
-	}
-	if t.metadataCompletedChunks == nil {
-		return false
-	}
-	for _, have := range t.metadataCompletedChunks {
-		if !have {
-			return false
-		}
-	}
-	return true
-}
-
 func checkMetadataSize(size int) error {
 	// Compare as int: converting to uint32 first truncates sizes >= 1<<32 (and wraps negatives) so
 	// they would pass, then make() would either panic or allocate gigabytes.
@@ -737,56 +691,6 @@ func checkMetadataSize(size int) error {
 		return log.WithLevel(log.Warning, errors.New("bad size"))
 	}
 	return nil
-}
-
-// Picks the metadata size claimed by the most conns. Changing size discards metadata progress, so
-// the current size is kept unless another size has strictly more support, rather than whichever
-// peer spoke last.
-func (t *Torrent) updateMetadataSize() {
-	if t.haveInfo() || t.closed.IsSet() {
-		return
-	}
-	counts := make(map[int]int)
-	for c := range t.conns {
-		if c.peerMetadataSize != 0 {
-			counts[c.peerMetadataSize]++
-			if c.servedMetadataSize == c.peerMetadataSize {
-				// More than all the conns that only make claims.
-				counts[c.peerMetadataSize] += len(t.conns)
-			}
-		}
-	}
-	best := len(t.metadataBytes)
-	for size, count := range counts {
-		if count > counts[best] {
-			best = size
-		}
-	}
-	if best == 0 {
-		return
-	}
-	// Sizes are checked before being recorded on conns.
-	panicif.Err(t.setMetadataSize(best))
-}
-
-func (t *Torrent) setMetadataSize(size int) (err error) {
-	if t.haveInfo() {
-		// We already know the correct metadata size.
-		return
-	}
-	if err = checkMetadataSize(size); err != nil {
-		return
-	}
-	if len(t.metadataBytes) == size {
-		return
-	}
-	t.metadataBytes = make([]byte, size)
-	t.metadataCompletedChunks = make([]bool, (size+(1<<14)-1)/(1<<14))
-	t.metadataChanged.Broadcast()
-	for c := range t.conns {
-		c.requestPendingMetadata()
-	}
-	return
 }
 
 // Returns the best name for the torrent. This is either the name in the info dict, or a display
@@ -936,17 +840,19 @@ func (t *Torrent) writeStatus(w io.Writer) {
 	}
 	fmt.Fprintf(w, "Metadata length: %d\n", t.metadataSize())
 	if !t.haveInfo() {
-		fmt.Fprintf(w, "Metadata have: ")
-		for _, h := range t.metadataCompletedChunks {
-			fmt.Fprintf(w, "%c", func() rune {
-				if h {
-					return 'H'
-				} else {
-					return '.'
-				}
-			}())
+		for key, partial := range t.partialMetadata {
+			fmt.Fprintf(w, "Metadata have for %v bytes: ", key.size)
+			for _, p := range partial.pieces {
+				fmt.Fprintf(w, "%c", func() rune {
+					if p != nil {
+						return 'H'
+					} else {
+						return '.'
+					}
+				}())
+			}
+			fmt.Fprintln(w)
 		}
-		fmt.Fprintln(w)
 	}
 	// Note this might be shared with other torrents.
 	fmt.Fprintf(w, "Piece request order length: %v\n", func() any {
@@ -1351,8 +1257,8 @@ func (t *Torrent) countBytesHashed(n int64) {
 
 func (t *Torrent) hashPiece(piece pieceIndex) (
 	correct bool,
-// These are peers that sent us blocks that differ from what we hash here. TODO: Track Peer not
-// bannable addr for peer types that are rebuked differently.
+	// These are peers that sent us blocks that differ from what we hash here. TODO: Track Peer not
+	// bannable addr for peer types that are rebuked differently.
 	differingPeers map[bannableAddr]struct{},
 	err error,
 ) {
@@ -1426,7 +1332,7 @@ func sumExactly(dst []byte, sum func(b []byte) []byte) {
 }
 
 func (t *Torrent) hashPieceWithSpecificHash(piece pieceIndex, h hash.Hash) (
-// These are peers that sent us blocks that differ from what we hash here.
+	// These are peers that sent us blocks that differ from what we hash here.
 	differingPeers map[bannableAddr]struct{},
 	err error,
 ) {
@@ -1470,8 +1376,8 @@ func (t *Torrent) havePiece(index pieceIndex) bool {
 }
 
 func (t *Torrent) maybeDropMutuallyCompletePeer(
-// I'm not sure about taking peer here, not all peer implementations actually drop. Maybe that's
-// okay?
+	// I'm not sure about taking peer here, not all peer implementations actually drop. Maybe that's
+	// okay?
 	p *PeerConn,
 ) {
 	if !t.cl.config.DropMutuallyCompletePeers {
@@ -1920,32 +1826,104 @@ func (t *Torrent) readAt(b []byte, off int64) (n int, err error) {
 	return
 }
 
-// Returns an error if the metadata was completed, but couldn't be set for some reason. Blame it on
-// the last peer to contribute. TODO: Actually we shouldn't blame peers for failure to open storage
-// etc. Also we should probably cached metadata pieces per-Peer, to isolate failure appropriately.
-func (t *Torrent) maybeCompleteMetadata() error {
+// Identifies metadata that's put together from peers' pieces. Peers can claim any size and send
+// anything, and only the whole can be checked. So they are kept apart by size, and by conn after
+// pieces from several of them turned out bad.
+type metadataKey struct {
+	size int
+	conn *PeerConn
+}
+
+type partialMetadata struct {
+	// Of 16 KiB each, nil if missing.
+	pieces [][]byte
+	// Size of the pieces that aren't missing.
+	have int
+}
+
+// The most memory for a torrent's metadata pieces. Peers that send different metadata, or that have to
+// send all of it, could otherwise take maxMetadataSize each.
+var maxPartialMetadata = 4 * int(maxMetadataSize)
+
+// Saves a metadata piece, and sets the info if it was the last one missing. Returns an error if the
+// info couldn't be set and all of it is from this peer. TODO: Actually we shouldn't blame peers for
+// failure to open storage etc.
+func (t *Torrent) gotMetadataPiece(c *PeerConn, index int, data []byte) error {
 	if t.haveInfo() {
-		// Nothing to do.
 		return nil
 	}
-	if !t.haveAllMetadataPieces() {
-		// Don't have enough metadata pieces.
+	key := c.metadataKey()
+	partial := t.partialMetadata[key]
+	if partial == nil {
+		partial = &partialMetadata{pieces: make([][]byte, metadataPieceCount(key.size))}
+		g.MakeMapIfNil(&t.partialMetadata)
+		t.partialMetadata[key] = partial
+	}
+	partial.have += len(data) - len(partial.pieces[index])
+	// The message it's from can be much larger.
+	partial.pieces[index] = bytes.Clone(data)
+	if partial.have < key.size {
+		t.limitPartialMetadata()
 		return nil
 	}
-	err := t.setInfoBytesLocked(t.metadataBytes)
-	if err != nil {
-		t.invalidateMetadata()
-		// Someone sent bad data. We don't know who, so all who sent some have to do it again.
-		for c := range t.conns {
-			c.servedMetadataSize = 0
+	err := t.setInfoBytesLocked(bytes.Join(partial.pieces, nil))
+	if err == nil {
+		if t.cl.config.Debug {
+			t.logger.Printf("%s: got metadata from peers", t)
 		}
-		t.updateMetadataSize()
-		return fmt.Errorf("error setting info bytes: %w", err)
+		return nil
 	}
-	if t.cl.config.Debug {
-		t.logger.Printf("%s: got metadata from peers", t)
+	err = fmt.Errorf("error setting info bytes: %w", err)
+	t.logger.WithDefaultLevel(log.Warning).Printf("error completing metadata: %v", err)
+	delete(t.partialMetadata, key)
+	if key.conn != nil {
+		return err
+	}
+	t.metadataPerConn = true
+	t.partialMetadata = nil
+	for c := range t.conns {
+		c.requestPendingMetadata()
 	}
 	return nil
+}
+
+// Drops the peers with the most metadata pieces if there are too many. The real metadata is usually
+// small.
+func (t *Torrent) limitPartialMetadata() {
+	total := 0
+	var worst metadataKey
+	for key, partial := range t.partialMetadata {
+		total += partial.have
+		if worst.size == 0 || partial.have > t.partialMetadata[worst].have {
+			worst = key
+		}
+	}
+	if total <= maxPartialMetadata {
+		return
+	}
+	delete(t.partialMetadata, worst)
+	for c := range t.conns {
+		if c.metadataKey() == worst {
+			t.dropConnection(c)
+		}
+	}
+}
+
+// Forgets the metadata pieces that only a closed conn could complete. The last ones are kept, in
+// case peers never stay for long enough to send all of it.
+func (t *Torrent) forgetMetadataPieces(closed *PeerConn) {
+	key := closed.metadataKey()
+	if key.conn == nil {
+		if len(t.partialMetadata) < 2 {
+			return
+		}
+		for c := range t.conns {
+			if c.metadataKey() == key {
+				return
+			}
+		}
+	}
+	delete(t.partialMetadata, key)
 }
 
 func (t *Torrent) readerPiecePriorities() (now, readahead bitmap.Bitmap) {
@@ -2043,10 +2021,7 @@ func (t *Torrent) deletePeerConn(c *PeerConn) (ret bool) {
 	}
 	_, ret = t.conns[c]
 	delete(t.conns, c)
-	if ret && c.peerMetadataSize != 0 {
-		// The conn no longer counts towards the metadata size.
-		t.updateMetadataSize()
-	}
+	t.forgetMetadataPieces(c)
 	// Avoid adding a drop event more than once. Probably we should track whether we've generated
 	// the drop event against the PexConnState instead.
 	if ret {

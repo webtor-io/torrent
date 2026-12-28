@@ -48,6 +48,10 @@ func newRequestFromMessage(msg *pp.Message) Request {
 	}
 }
 
+func metadataPieceCount(totalSize int) int {
+	return (totalSize + (1 << 14) - 1) / (1 << 14)
+}
+
 // The size in bytes of a metadata extension piece.
 func metadataPieceSize(totalSize, piece int) int {
 	ret := totalSize - piece*(1<<14)

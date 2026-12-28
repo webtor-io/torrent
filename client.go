@@ -1345,26 +1345,12 @@ func (cl *Client) gotMetadataExtensionMsg(payload []byte, t *Torrent, c *PeerCon
 		if begin < 0 || begin >= len(payload) {
 			return fmt.Errorf("data has bad offset in payload: %d", begin)
 		}
-		if d.TotalSize == c.peerMetadataSize && c.servedMetadataSize != d.TotalSize {
-			c.servedMetadataSize = d.TotalSize
-			t.updateMetadataSize()
-		}
-		if d.TotalSize != len(t.metadataBytes) {
-			// The peer has a different idea of the metadata. Don't mix its data into ours.
+		if d.TotalSize != c.peerMetadataSize {
 			c.protocolLogger.Levelf(log.Debug, "ignoring metadata piece for total size %v", d.TotalSize)
 			return nil
 		}
-		t.saveMetadataPiece(piece, payload[begin:])
 		c.lastUsefulChunkReceived = time.Now()
-		err = t.maybeCompleteMetadata()
-		if err != nil {
-			// Log this at the Torrent-level, as we don't partition metadata by Peer yet, so we
-			// don't know who to blame. TODO: Also errors can be returned here that aren't related
-			// to verifying metadata, which should be fixed. This should be tagged with metadata, so
-			// log consumers can filter for this message.
-			t.logger.WithDefaultLevel(log.Warning).Printf("error completing metadata: %v", err)
-		}
-		return err
+		return t.gotMetadataPiece(c, piece, payload[begin:])
 	case pp.RequestMetadataExtensionMsgType:
 		if !t.haveMetadataPiece(piece) {
 			c.write(t.newMetadataExtensionMessage(c, pp.RejectMetadataExtensionMsgType, d.Piece, nil))
@@ -1449,9 +1435,6 @@ func (cl *Client) newTorrentOpt(opts AddTorrentOpts) (t *Torrent) {
 		storageOpener:       storageClient,
 		maxEstablishedConns: cl.config.EstablishedConnsPerTorrent,
 
-		metadataChanged: sync.Cond{
-			L: cl.locker(),
-		},
 		gotMetainfoC: make(chan struct{}),
 
 		ignoreUnverifiedPieceCompletion: opts.IgnoreUnverifiedPieceCompletion,

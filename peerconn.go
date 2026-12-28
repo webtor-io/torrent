@@ -102,8 +102,6 @@ type PeerConn struct {
 	sentDhtPing bool
 	// The metadata_size from the peer's extended handshake, or 0.
 	peerMetadataSize int
-	// The size the peer has sent metadata for, or 0. Until then peerMetadataSize is only a claim.
-	servedMetadataSize int
 
 	requestState requestStrategy.PeerRequestState
 
@@ -584,6 +582,15 @@ func (cn *PeerConn) peerSentHaveNone() error {
 	return nil
 }
 
+// Which metadata this peer's pieces are part of.
+func (c *PeerConn) metadataKey() (key metadataKey) {
+	key.size = c.peerMetadataSize
+	if c.t.metadataPerConn {
+		key.conn = c
+	}
+	return
+}
+
 func (c *PeerConn) requestPendingMetadata() {
 	if c.t.haveInfo() {
 		return
@@ -594,8 +601,9 @@ func (c *PeerConn) requestPendingMetadata() {
 	}
 	// Request metadata pieces that we don't have in a random order.
 	var pending []int
-	for index := 0; index < c.t.metadataPieceCount(); index++ {
-		if !c.t.haveMetadataPiece(index) && !c.requestedMetadataPiece(index) {
+	partial := c.t.partialMetadata[c.metadataKey()]
+	for index := range metadataPieceCount(c.peerMetadataSize) {
+		if (partial == nil || partial.pieces[index] == nil) && !c.requestedMetadataPiece(index) {
 			pending = append(pending, index)
 		}
 	}
@@ -1144,8 +1152,10 @@ func (c *PeerConn) onReadExtendedMsg(id pp.ExtensionNumber, payload []byte) (err
 			if err = checkMetadataSize(d.MetadataSize); err != nil {
 				return fmt.Errorf("setting metadata size to %d: %w", d.MetadataSize, err)
 			}
-			c.peerMetadataSize = d.MetadataSize
-			t.updateMetadataSize()
+			// The handshake can be repeated, but the info has only one size.
+			if c.peerMetadataSize == 0 {
+				c.peerMetadataSize = d.MetadataSize
+			}
 		}
 		c.requestPendingMetadata()
 		if !t.cl.config.DisablePEX {
