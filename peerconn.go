@@ -102,6 +102,8 @@ type PeerConn struct {
 	sentDhtPing bool
 	// The metadata_size from the peer's extended handshake, or 0.
 	peerMetadataSize int
+	// The size the peer has sent metadata for, or 0. Until then peerMetadataSize is only a claim.
+	servedMetadataSize int
 
 	requestState requestStrategy.PeerRequestState
 

@@ -285,6 +285,7 @@ func TestMetadataSizeNotResetByOnePeer(t *testing.T) {
 	qt.Assert(t, qt.HasLen(tt.metadataBytes, realSize))
 	// Receive the only metadata piece but don't complete it yet.
 	tt.saveMetadataPiece(0, mi.InfoBytes)
+	a.servedMetadataSize = realSize
 	b := newConn()
 	handshake(b, realSize+1)
 	qt.Check(t, qt.HasLen(tt.metadataBytes, realSize))

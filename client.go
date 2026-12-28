@@ -1263,12 +1263,19 @@ func (pc *PeerConn) sendInitialMessages() {
 			ExtendedID: pp.HandshakeExtendedID,
 			ExtendedPayload: func() []byte {
 				msg := pp.ExtendedHandshakeMessage{
-					V:            cl.config.ExtendedHandshakeClientVersion,
-					Reqq:         localClientReqq,
-					YourIp:       pp.CompactIp(pc.remoteIp()),
-					Encryption:   cl.config.HeaderObfuscationPolicy.Preferred || !cl.config.HeaderObfuscationPolicy.RequirePreferred,
-					Port:         cl.incomingPeerPort(),
-					MetadataSize: t.metadataSize(),
+					V:          cl.config.ExtendedHandshakeClientVersion,
+					Reqq:       localClientReqq,
+					YourIp:     pp.CompactIp(pc.remoteIp()),
+					Encryption: cl.config.HeaderObfuscationPolicy.Preferred || !cl.config.HeaderObfuscationPolicy.RequirePreferred,
+					Port:       cl.incomingPeerPort(),
+					// What we have from other peers without the info is only a guess. Peers would
+					// count it as another claim.
+					MetadataSize: func() int {
+						if !t.haveInfo() {
+							return 0
+						}
+						return t.metadataSize()
+					}(),
 					// TODO: We can figure these out specific to the socket used.
 					Ipv4: pp.CompactIp(cl.config.PublicIp4.To4()),
 					Ipv6: cl.config.PublicIp6.To16(),
@@ -1330,14 +1337,18 @@ func (cl *Client) gotMetadataExtensionMsg(payload []byte, t *Torrent, c *PeerCon
 			return fmt.Errorf("got unexpected piece %d", piece)
 		}
 		c.metadataRequests[piece] = false
+		begin := len(payload) - d.PieceSize()
+		if begin < 0 || begin >= len(payload) {
+			return fmt.Errorf("data has bad offset in payload: %d", begin)
+		}
+		if d.TotalSize == c.peerMetadataSize && c.servedMetadataSize != d.TotalSize {
+			c.servedMetadataSize = d.TotalSize
+			t.updateMetadataSize()
+		}
 		if d.TotalSize != len(t.metadataBytes) {
 			// The peer has a different idea of the metadata. Don't mix its data into ours.
 			c.protocolLogger.Levelf(log.Debug, "ignoring metadata piece for total size %v", d.TotalSize)
 			return nil
-		}
-		begin := len(payload) - d.PieceSize()
-		if begin < 0 || begin >= len(payload) {
-			return fmt.Errorf("data has bad offset in payload: %d", begin)
 		}
 		t.saveMetadataPiece(piece, payload[begin:])
 		c.lastUsefulChunkReceived = time.Now()

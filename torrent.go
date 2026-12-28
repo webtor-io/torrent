@@ -736,6 +736,10 @@ func (t *Torrent) updateMetadataSize() {
 	for c := range t.conns {
 		if c.peerMetadataSize != 0 {
 			counts[c.peerMetadataSize]++
+			if c.servedMetadataSize == c.peerMetadataSize {
+				// More than all the conns that only make claims.
+				counts[c.peerMetadataSize] += len(t.conns)
+			}
 		}
 	}
 	best := len(t.metadataBytes)
@@ -1917,6 +1921,11 @@ func (t *Torrent) maybeCompleteMetadata() error {
 	err := t.setInfoBytesLocked(t.metadataBytes)
 	if err != nil {
 		t.invalidateMetadata()
+		// Someone sent bad data. We don't know who, so all who sent some have to do it again.
+		for c := range t.conns {
+			c.servedMetadataSize = 0
+		}
+		t.updateMetadataSize()
 		return fmt.Errorf("error setting info bytes: %w", err)
 	}
 	if t.cl.config.Debug {
