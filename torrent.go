@@ -230,6 +230,11 @@ func (t *Torrent) selectivePieceAvailabilityFromPeers(i pieceIndex) (count int) 
 		if _, ok := t.connsWithAllPieces[peer]; ok {
 			return
 		}
+		if peer.closed.IsSet() {
+			// Its pieces were already taken back when it closed. It stays in t.conns until its read
+			// loop ends, which can be after we get the info.
+			return
+		}
 		if peer.peerHasPiece(i) {
 			count++
 		}
