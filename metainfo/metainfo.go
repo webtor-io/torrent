@@ -60,6 +60,10 @@ func LoadFromFile(filename string) (*MetaInfo, error) {
 
 func (mi *MetaInfo) UnmarshalInfo() (info Info, err error) {
 	err = bencode.Unmarshal(mi.InfoBytes, &info)
+	if err == nil {
+		// Listing the files builds their paths, and callers do that without validating the info.
+		err = info.FileTree.CheckPathsCost()
+	}
 	return
 }
 
