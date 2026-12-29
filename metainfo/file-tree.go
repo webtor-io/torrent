@@ -195,3 +195,39 @@ func (ft *FileTree) Validate() error {
 	})
 	return err
 }
+
+// A v2 file tree names each directory once, but every file below a directory is given a path that
+// spells it out again (FileInfo.Path and PathUtf8, and in the client the File's path strings and the
+// storage's paths), so a deep tree of many small files implies far more memory than its size. These
+// bound the total cost of all file paths, counted as a string header plus the name bytes for each
+// component, to a multiple of the cost of the tree's own nodes counted the same way, plus an allowance
+// so small trees pass at any depth. In a v1 info every file spells out its own path, so it needs no
+// cap. The ratio is roughly how much longer a file's directories are than its own name. It is a tunable
+// policy limit, not a protocol one.
+const (
+	fileTreePathComponentCost  = 16
+	maxFileTreePathCostPerNode = 16
+	fileTreePathCostAllowance  = 4 << 20
+)
+
+// CheckPathsCost returns an error if the paths of the files would take far more memory than the tree
+// does.
+func (ft *FileTree) CheckPathsCost() error {
+	var nodes, paths int64
+	ft.Walk(nil, func(path []string, node *FileTree) {
+		nodes += fileTreePathComponentCost
+		if len(path) != 0 {
+			nodes += int64(len(path[len(path)-1]))
+		}
+		if node.IsDir() {
+			return
+		}
+		for _, name := range path {
+			paths += fileTreePathComponentCost + int64(len(name))
+		}
+	})
+	if limit := fileTreePathCostAllowance + maxFileTreePathCostPerNode*nodes; paths > limit {
+		return fmt.Errorf("file tree paths cost %v, more than the %v allowed for a tree that costs %v", paths, limit, nodes)
+	}
+	return nil
+}

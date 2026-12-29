@@ -71,6 +71,12 @@ func (t *Torrent) trySource(source string) (retry g.Option[time.Duration], err e
 		retry.Set(time.Minute + time.Duration(rand.Int64N(int64(time.Minute))))
 		return
 	}
+	// Peers can't hand over a larger one either. What else is in the body is mostly piece layers, which
+	// don't grow when decoded like an info can.
+	if err = checkMetadataSize(len(mi.InfoBytes)); err != nil {
+		err = fmt.Errorf("info of %d bytes: %w", len(mi.InfoBytes), err)
+		return
+	}
 	err = t.cl.config.MetainfoSourcesMerger(t, &mi)
 	return
 }
