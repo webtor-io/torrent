@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/anacrolix/torrent/metainfo"
 	"github.com/anacrolix/torrent/tracker/shared"
 )
 
@@ -95,4 +96,30 @@ func TestMetainfoSourceDeclaredStringLongerThanBodyIsRefused(t *testing.T) {
 	_, err := getTorrentSource(context.Background(), srv.URL+"/x.torrent", http.DefaultClient)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), fmt.Sprintf("exceeds limit (%d)", len(body)))
+}
+
+// An info from a source is held to the same size as one from peers. A larger one is refused for good,
+// as downloading it again gives the same.
+func TestMetainfoSourceInfoLimit(t *testing.T) {
+	cl, err := NewClient(TestingConfig(t))
+	require.NoError(t, err)
+	defer cl.Close()
+	try := func(infoLen int) (error, bool) {
+		n := infoLen - len("d1:x00000000:e")
+		info := fmt.Sprintf("d1:x%08d:%se", n, strings.Repeat("x", n))
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprintf(w, "d4:info%se", info)
+		}))
+		defer srv.Close()
+		tt, _ := cl.AddTorrentInfoHash(metainfo.HashBytes([]byte(info)))
+		defer tt.Drop()
+		retry, err := tt.trySource(srv.URL)
+		return err, retry.Ok
+	}
+	// It's not refused for its size, but isn't a valid info either.
+	err, _ = try(int(maxMetadataSize))
+	assert.NotContains(t, fmt.Sprint(err), "bad size")
+	err, retry := try(int(maxMetadataSize) + 1)
+	assert.EqualError(t, err, "info of 16777217 bytes: bad size")
+	assert.False(t, retry)
 }

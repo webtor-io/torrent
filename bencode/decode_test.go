@@ -427,7 +427,7 @@ func TestDecodeBigIntLengthLimit(t *testing.T) {
 // Values with nowhere to go used to be built as Go values first, at over 200 bytes of memory per
 // byte of input.
 func TestDecodeIgnoredValuesCost(t *testing.T) {
-	// As many containers as are allowed for its size.
+	// Close to as many containers as are allowed for its size.
 	junk := "l" + strings.Repeat("d15:aaaaaaaaaaaaaaalee", 1<<15) + "e"
 	for name, tc := range map[string]struct {
 		input string
