@@ -26,6 +26,16 @@ const maxBigIntLen = 1 << 10
 // deep, so this bound is not restrictive in practice.
 const DefaultMaxDepth = 64
 
+// Limits how many dicts and lists a value can have for its size. An empty one is 2 bytes, but can take
+// hundreds decoded, so a few megabytes of them would take gigabytes. Each container of a v1 file (its
+// dict and its path) has at least 12 bytes, and of a file in a v2 file tree at least 10. A v2 directory
+// can have fewer if its name is under 6 characters. That's made up for by its files, unless there are
+// tens of thousands of such directories with nothing but empty files. The first containers are free.
+const (
+	minBytesPerContainer = 10
+	freeContainers       = 1 << 14
+)
+
 type MaxStrLen = int64
 
 type Decoder struct {
@@ -44,10 +54,13 @@ type Decoder struct {
 	Offset int64
 	// Current nesting depth of dicts and lists during a Decode. It is 0 outside of a Decode call.
 	depth int
-	buf   bytes.Buffer
+	// Where the current Decode started, and how many dicts and lists it has entered.
+	start, containers int64
+	buf               bytes.Buffer
 }
 
 func (d *Decoder) Decode(v interface{}) (err error) {
+	d.start, d.containers = d.Offset, 0
 	defer func() {
 		if err != nil {
 			return
@@ -856,6 +869,10 @@ func (d *Decoder) enterContainer(offset int64) {
 	d.depth++
 	if d.depth > maxDepth {
 		d.throwSyntaxError(offset, fmt.Errorf("nesting depth %d exceeds limit (%d)", d.depth, maxDepth))
+	}
+	d.containers++
+	if d.containers > freeContainers+(offset-d.start)/minBytesPerContainer {
+		d.throwSyntaxError(offset, fmt.Errorf("%d dicts and lists are too many for the input size", d.containers))
 	}
 }
 
