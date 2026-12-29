@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -98,6 +99,12 @@ type PeerConn struct {
 	// The peer has everything. This can occur due to a special message, when
 	// we may not even know the number of pieces in the torrent yet.
 	peerSentHaveAll bool
+	// Whether we've pinged the peer's DHT node in response to a Port message.
+	sentDhtPing bool
+	// The metadata_size from the peer's extended handshake, or 0.
+	peerMetadataSize int
+	// The peer sent a metadata piece since we last asked it again for the ones it rejected.
+	sentMetadata bool
 
 	requestState requestStrategy.PeerRequestState
 
@@ -106,10 +113,12 @@ type PeerConn struct {
 	// Hash requests sent to the peer. If there's an issue we probably don't want to reissue these,
 	// because I haven't implemented it smart enough yet.
 	sentHashRequests map[hashRequest]struct{}
+	// Those the peer has replied to. A request is sent once per conn at most, whatever came of it.
+	answeredHashRequests map[hashRequest]struct{}
 	// Hash pieces received from the peer, mapped from pieces root to piece layer hashes. This way
 	// we can verify all the pieces for a file when they're all arrived before submitting them to
 	// the torrent.
-	receivedHashPieces map[[32]byte][][32]byte
+	receivedHashPieces map[[32]byte]*receivedFileHashes
 
 	// Requests from the peer that haven't yet been read from storage for upload.
 	unreadPeerRequests map[Request]struct{}
@@ -568,13 +577,46 @@ func (cn *PeerConn) onPeerSentHaveAll() error {
 }
 
 func (cn *PeerConn) peerSentHaveNone() error {
-	if !cn.peerSentHaveAll {
-		cn.t.decPeerPieceAvailability(&cn.Peer)
-	}
+	// This also removes the conn from the set of conns with all pieces if it sent HaveAll.
+	cn.t.decPeerPieceAvailability(&cn.Peer)
 	cn._peerPieces.Clear()
 	cn.peerSentHaveAll = false
 	cn.peerPiecesChanged()
 	return nil
+}
+
+// Handles the size that the peer claims for the metadata, in a handshake or with a piece. It may not
+// have known it at first, or only one that another peer told it.
+func (c *PeerConn) setPeerMetadataSize(size int) error {
+	if size == c.peerMetadataSize {
+		return nil
+	}
+	if err := checkMetadataSize(size); err != nil {
+		return fmt.Errorf("setting metadata size to %d: %w", size, err)
+	}
+	first := c.peerMetadataSize == 0
+	delete(c.t.partialMetadata, metadataKey{c.peerMetadataSize, c})
+	c.peerMetadataSize = size
+	if first {
+		// It may have ignored the request for the first piece.
+		clear(c.metadataRequests)
+		// Someone has the metadata now. Peers that didn't when they connected may too.
+		for other := range c.t.conns {
+			if other.peerMetadataSize == 0 {
+				other.requestPendingMetadata()
+			}
+		}
+	}
+	return nil
+}
+
+// Asks again for the metadata pieces that the peer rejected, once it has answered all requests. Some
+// peers only take so many at a time. It has to have sent a piece too, or this could go on forever.
+func (c *PeerConn) retryMetadataRequests() {
+	if c.sentMetadata && !slices.Contains(c.metadataRequests, true) {
+		c.sentMetadata = false
+		c.requestPendingMetadata()
+	}
 }
 
 func (c *PeerConn) requestPendingMetadata() {
@@ -587,8 +629,14 @@ func (c *PeerConn) requestPendingMetadata() {
 	}
 	// Request metadata pieces that we don't have in a random order.
 	var pending []int
-	for index := 0; index < c.t.metadataPieceCount(); index++ {
-		if !c.t.haveMetadataPiece(index) && !c.requestedMetadataPiece(index) {
+	key := metadataKey{size: c.peerMetadataSize}
+	if c.t.metadataPerConn {
+		key.conn = c
+	}
+	partial := c.t.partialMetadata[key]
+	// If the peer didn't tell the size, it comes with the first piece.
+	for index := range max(1, metadataPieceCount(c.peerMetadataSize)) {
+		if (partial == nil || partial.pieces[index] == nil) && !c.requestedMetadataPiece(index) {
 			pending = append(pending, index)
 		}
 	}
@@ -640,9 +688,18 @@ func (me *PeerConn) numPeerRequests() int {
 	return len(me.unreadPeerRequests) + len(me.readyPeerRequests)
 }
 
+// The expvar key for a peer-requested chunk length. Lengths are peer-controlled, so only powers of
+// two get their own key, keeping the number of keys in the global map bounded.
+func requestedChunkLengthKey(l pp.Integer) string {
+	if l != 0 && l&(l-1) == 0 {
+		return strconv.FormatUint(l.Uint64(), 10)
+	}
+	return "other"
+}
+
 // startFetch is for testing purposes currently.
 func (c *PeerConn) onReadRequest(r Request, startFetch bool) error {
-	requestedChunkLengths.Add(strconv.FormatUint(r.Length.Uint64(), 10), 1)
+	requestedChunkLengths.Add(requestedChunkLengthKey(r.Length), 1)
 	if c.havePeerRequest(r) {
 		torrent.Add("duplicate requests received", 1)
 		if c.fastEnabled() {
@@ -683,7 +740,12 @@ func (c *PeerConn) onReadRequest(r Request, startFetch bool) error {
 		requestsReceivedForMissingPieces.Add(1)
 		return fmt.Errorf("peer requested piece we don't have: %v", r.Index.Int())
 	}
-	pieceLength := c.t.pieceLength(pieceIndex(r.Index))
+	// In v2 and hybrid torrents peers see a file's last piece padded with zeros to the piece length
+	// (BEP 47), so a request can run up to the piece length.
+	pieceLength := pp.Integer(c.t.info.PieceLength)
+	if !c.t.info.FilesArePieceAligned() {
+		pieceLength = c.t.pieceLength(pieceIndex(r.Index))
+	}
 	// Check this after we know we have the piece, so that the piece length will be known.
 	if chunkOverflowsPiece(r.ChunkSpec, pieceLength) {
 		torrent.Add("bad requests received", 1)
@@ -845,8 +907,11 @@ func (c *PeerConn) useBestReject(r Request) {
 }
 
 func (c *PeerConn) readPeerRequestData(r Request) ([]byte, error) {
-	b := make([]byte, r.Length)
+	data := make([]byte, r.Length)
 	p := c.t.info.Piece(int(r.Index))
+	// Past the piece's data is the zero padding of v2 and hybrid torrents, see onReadRequest.
+	dataEnd := c.t.pieceLength(pieceIndex(r.Index)).Int()
+	b := data[:min(len(data), max(0, dataEnd-r.Begin.Int()))]
 	n, err := c.t.readAt(b, p.Offset()+int64(r.Begin))
 	if n == len(b) {
 		if errors.Is(err, io.EOF) {
@@ -857,7 +922,7 @@ func (c *PeerConn) readPeerRequestData(r Request) ([]byte, error) {
 			panic("expected error")
 		}
 	}
-	return b, err
+	return data, err
 }
 
 func (c *PeerConn) logProtocolBehaviour(level log.Level, format string, arg ...interface{}) {
@@ -868,6 +933,29 @@ func (c *PeerConn) logProtocolBehaviour(level log.Level, format string, arg ...i
 
 // Processes incoming BitTorrent wire-protocol messages. The client lock is held upon entry and
 // exit. Returning will end the connection.
+// Pings the peer's DHT node. Only the first Port message on a conn is acted on, so a peer can't
+// make us send a ping per message.
+func (c *PeerConn) onPeerSentPort(port uint16) {
+	if c.sentDhtPing {
+		return
+	}
+	ipa, ok := tryIpPortFromNetAddr(c.RemoteAddr)
+	if !ok {
+		return
+	}
+	c.sentDhtPing = true
+	pingAddr := net.UDPAddr{
+		IP:   ipa.IP,
+		Port: ipa.Port,
+	}
+	if port != 0 {
+		pingAddr.Port = int(port)
+	}
+	c.t.cl.eachDhtServer(func(s DhtServer) {
+		go s.Ping(&pingAddr)
+	})
+}
+
 func (c *PeerConn) mainReadLoop() (err error) {
 	defer func() {
 		if err != nil {
@@ -885,6 +973,24 @@ func (c *PeerConn) mainReadLoop() (err error) {
 		Pool:      &t.chunkPool,
 	}
 	for {
+		// Replies to the peer are buffered from here. Stop reading until the writer catches up.
+		if wait, taken := c.messageWriter.readLoopShouldWait(); wait {
+			cl.unlock()
+			timeout := time.NewTimer(peerReadTimeout)
+			select {
+			case <-taken:
+			case <-c.closed.Done():
+			case <-timeout.C:
+				// The read deadline doesn't run while we aren't reading.
+				err = errors.New("timed out waiting for the peer to read")
+			}
+			timeout.Stop()
+			cl.lock()
+			if err != nil || t.closed.IsSet() || c.closed.IsSet() {
+				return
+			}
+			continue
+		}
 		var msg pp.Message
 		func() {
 			cl.unlock()
@@ -993,20 +1099,7 @@ func (c *PeerConn) mainReadLoop() (err error) {
 			req := newRequestFromMessage(&msg)
 			c.onPeerSentCancel(req)
 		case pp.Port:
-			ipa, ok := tryIpPortFromNetAddr(c.RemoteAddr)
-			if !ok {
-				break
-			}
-			pingAddr := net.UDPAddr{
-				IP:   ipa.IP,
-				Port: ipa.Port,
-			}
-			if msg.Port != 0 {
-				pingAddr.Port = int(msg.Port)
-			}
-			cl.eachDhtServer(func(s DhtServer) {
-				go s.Ping(&pingAddr)
-			})
+			c.onPeerSentPort(msg.Port)
 		case pp.Suggest:
 			torrent.Add("suggests received", 1)
 			log.Fmsg("peer suggested piece %d", msg.Index).AddValues(c, msg.Index).LogLevel(log.Debug, c.t.logger)
@@ -1087,23 +1180,25 @@ func (c *PeerConn) onReadExtendedMsg(id pp.ExtensionNumber, payload []byte) (err
 		c.PeerPrefersEncryption = d.Encryption
 		for name, id := range d.M {
 			if _, ok := c.PeerExtensionIDs[name]; !ok {
-				peersSupportingExtension.Add(
-					// expvar.Var.String must produce valid JSON. "ut_payme\xeet_address" was being
-					// entered here which caused problems later when unmarshalling.
-					strconv.Quote(string(name)),
-					1)
+				// Names are peer-controlled and the handshake can be repeated, so cap how many we
+				// track per conn.
+				if len(c.PeerExtensionIDs) >= maxPeerExtensionNames {
+					continue
+				}
+				peersSupportingExtension.add(string(name))
 			}
 			c.PeerExtensionIDs[name] = id
 		}
 		if d.MetadataSize != 0 {
-			if err = t.setMetadataSize(d.MetadataSize); err != nil {
-				return fmt.Errorf("setting metadata size to %d: %w", d.MetadataSize, err)
+			if err = c.setPeerMetadataSize(d.MetadataSize); err != nil {
+				return err
 			}
 		}
 		c.requestPendingMetadata()
 		if !t.cl.config.DisablePEX {
 			// BEP 27: a private torrent's peers are never shared, so they aren't listed.
-			if !t.isPrivate() {
+			// The extended handshake can be repeated, only list the conn once.
+			if !t.isPrivate() && !c.pex.Listed {
 				t.pex.Add(c) // we learnt enough now
 			}
 			// This checks the extension is supported internally.
@@ -1229,7 +1324,14 @@ func (cn *PeerConn) drop() {
 }
 
 func (cn *PeerConn) providedBadData() {
-	cn.t.cl.banPeerIP(cn.remoteIp())
+	ip := cn.remoteIp()
+	if ip == nil {
+		// Without an IP there's nothing to ban, so at least drop this connection.
+		cn.logger.Levelf(log.Debug, "can't ban peer without ip, dropping it")
+		cn.drop()
+		return
+	}
+	cn.t.cl.banPeerIP(ip)
 }
 
 // This is called when something has changed that should wake the writer, such as putting stuff into
@@ -1442,11 +1544,11 @@ file:
 		fileNumPieces := int((file.Length + info.PieceLength - 1) / info.PieceLength)
 		// We would be requesting the leaves, the file must be short enough that we can just do with
 		// the pieces root as the piece hash.
+		curFileBeginPiece := nextFileBeginPiece
+		nextFileBeginPiece += fileNumPieces
 		if fileNumPieces <= 1 {
 			continue
 		}
-		curFileBeginPiece := nextFileBeginPiece
-		nextFileBeginPiece += fileNumPieces
 		haveAllHashes := true
 		for i := range fileNumPieces {
 			torrentPieceIndex := curFileBeginPiece + i
@@ -1466,12 +1568,10 @@ file:
 			// Minimizing to the number of pieces in a file conflicts with the BEP.
 			length := merkle.RoundUpToPowerOfTwo(uint(min(512, fileNumPieces-index)))
 			if length < 2 {
-				// Tail batch with a single piece: the BEP hash-request length must be a
-				// power of two >= 2, so we cannot request this remainder from this peer.
-				// The piece hash is still reachable via the pieces-root chain or via a
-				// later request batched together with siblings. Skip instead of panicking.
-				pc.protocolLogger.Levelf(log.Warning, "skipping tail hash batch of length %d at index %d (fileNumPieces=%d)", length, index, fileNumPieces)
-				continue
+				// A file with fileNumPieces % 512 == 1 leaves a single trailing hash. The hash
+				// layer is padded to a power of two, so request the pad sibling too, per the BEP 52
+				// minimum length of 2. The responder pads hashes past the end of the file.
+				length = 2
 			}
 			if length%2 != 0 {
 				pc.protocolLogger.Levelf(log.Warning, "requesting odd hashes length %d", length)
@@ -1485,7 +1585,7 @@ file:
 				ProofLayers: proofLayers,
 			}
 			hr := hashRequestFromMessage(msg)
-			if generics.MapContains(pc.sentHashRequests, hr) {
+			if generics.MapContains(pc.sentHashRequests, hr) || generics.MapContains(pc.answeredHashRequests, hr) {
 				continue
 			}
 			pc.write(msg)
@@ -1496,41 +1596,93 @@ file:
 }
 
 func (pc *PeerConn) onReadHashes(msg *pp.Message) (err error) {
+	hr := hashRequestFromMessage(*msg)
+	// A BEP 52 Hashes message is only meaningful as a response to a request we sent. Treat anything
+	// else as peer-controlled protocol noise so it can't allocate per-file hash state or touch unknown
+	// pieces roots.
+	if !generics.MapContains(pc.sentHashRequests, hr) {
+		return fmt.Errorf("received unsolicited hashes message: %v", hr)
+	}
+	delete(pc.sentHashRequests, hr)
+	generics.MakeMapIfNil(&pc.answeredHashRequests)
+	pc.answeredHashRequests[hr] = struct{}{}
+	if msg.ProofLayers != 0 {
+		return errors.New("proof layers not supported")
+	}
+	if uint64(msg.Length) != uint64(len(msg.Hashes)) {
+		return fmt.Errorf("received %d hashes for length %d", len(msg.Hashes), msg.Length)
+	}
 	file := pc.t.getFileByPiecesRoot(msg.PiecesRoot)
 	if file == nil {
 		return fmt.Errorf("no file for pieces root %x", msg.PiecesRoot)
 	}
-	filePieceHashes := pc.receivedHashPieces[msg.PiecesRoot]
-	if filePieceHashes == nil {
-		filePieceHashes = make([][32]byte, file.numPieces())
+	numPieces := file.numPieces()
+	if uint64(msg.Index) > uint64(numPieces) {
+		return fmt.Errorf("hash index %d is past file piece count %d", msg.Index, numPieces)
+	}
+	fileHashes := pc.receivedHashPieces[msg.PiecesRoot]
+	if fileHashes == nil {
+		fileHashes = &receivedFileHashes{
+			hashes:   make([][32]byte, numPieces),
+			received: make([]bool, numPieces),
+		}
 		generics.MakeMapIfNil(&pc.receivedHashPieces)
-		pc.receivedHashPieces[msg.PiecesRoot] = filePieceHashes
+		pc.receivedHashPieces[msg.PiecesRoot] = fileHashes
 	}
-	if msg.ProofLayers != 0 {
-		// This isn't handled yet.
-		panic(msg.ProofLayers)
+	fileHashes.add(int(msg.Index), msg.Hashes)
+	// The root can only be checked once every piece hash for the file has arrived. Checking it
+	// sooner costs a full root computation per reply.
+	if fileHashes.numReceived < numPieces {
+		return nil
 	}
-	copy(filePieceHashes[msg.Index:], msg.Hashes)
+	delete(pc.receivedHashPieces, msg.PiecesRoot)
 	root := merkle.RootWithPadHash(
-		filePieceHashes,
+		fileHashes.hashes,
 		metainfo.HashForPiecePad(int64(pc.t.usualPieceSize())))
 	expectedPiecesRoot := file.piecesRoot.Unwrap()
-	if root == expectedPiecesRoot {
-		pc.protocolLogger.WithNames(v2HashesLogName).Levelf(
-			log.Info,
-			"got piece hashes for file %v (num pieces %v)",
-			file, file.numPieces())
-		for filePieceIndex, peerHash := range filePieceHashes {
-			torrentPieceIndex := file.BeginPieceIndex() + filePieceIndex
-			pc.t.piece(torrentPieceIndex).setV2Hash(peerHash)
+	if root != expectedPiecesRoot {
+		// The peer's hashes are provably wrong.
+		torrent.Add("v2 piece hashes received with wrong root", 1)
+		return fmt.Errorf(
+			"piece hashes for file %v have root %x, expected %x",
+			file, root, expectedPiecesRoot)
+	}
+	pc.protocolLogger.WithNames(v2HashesLogName).Levelf(
+		log.Info,
+		"got piece hashes for file %v (num pieces %v)",
+		file, numPieces)
+	// Files with the same content share a pieces root.
+	for _, f := range *pc.t.files {
+		if f.piecesRoot != file.piecesRoot || f.numPieces() != numPieces {
+			continue
 		}
-	} else {
-		pc.protocolLogger.WithNames(v2HashesLogName).Levelf(
-			log.Debug,
-			"peer file piece hashes root mismatch: %x != %x",
-			root, expectedPiecesRoot)
+		for filePieceIndex, peerHash := range fileHashes.hashes {
+			pc.t.piece(f.BeginPieceIndex() + filePieceIndex).setV2Hash(peerHash)
+		}
 	}
 	return nil
+}
+
+// Piece layer hashes received from a peer for one file.
+type receivedFileHashes struct {
+	hashes      [][32]byte
+	received    []bool
+	numReceived int
+}
+
+// Adds hashes starting at file piece index. Hashes past the end of the file are padding.
+func (me *receivedFileHashes) add(index int, hashes [][32]byte) {
+	for i, h := range hashes {
+		j := index + i
+		if j >= len(me.hashes) {
+			break
+		}
+		me.hashes[j] = h
+		if !me.received[j] {
+			me.received[j] = true
+			me.numReceived++
+		}
+	}
 }
 
 func (pc *PeerConn) getHashes(msg *pp.Message) ([][32]byte, error) {
@@ -1547,7 +1699,8 @@ func (pc *PeerConn) getHashes(msg *pp.Message) ([][32]byte, error) {
 	beginPieceIndex := file.BeginPieceIndex()
 	endPieceIndex := file.EndPieceIndex()
 	length := merkle.RoundUpToPowerOfTwo(uint(endPieceIndex - beginPieceIndex))
-	if uint(msg.Index+msg.Length) > length {
+	// Widen before adding so the sum can't wrap.
+	if uint64(msg.Index)+uint64(msg.Length) > uint64(length) {
 		return nil, errors.New("invalid hash range")
 	}
 
@@ -1570,7 +1723,8 @@ func (pc *PeerConn) getHashes(msg *pp.Message) ([][32]byte, error) {
 }
 
 func (pc *PeerConn) onHashRequest(msg *pp.Message) error {
-	if !pc.t.info.HasV2() {
+	// The info is nil until we have it, and peers can send hash requests at any time.
+	if !pc.t.haveInfo() || !pc.t.info.HasV2() {
 		return errors.New("torrent has no v2 metadata")
 	}
 
@@ -1861,14 +2015,18 @@ func (cn *PeerConn) onNeedUpdateRequests(reason updateRequestReason) {
 
 // Returns true if it was valid to reject the request.
 func (c *PeerConn) remoteRejectedRequest(r RequestIndex) bool {
+	reason := peerUpdateRequestsRemoteRejectReason
 	if c.deleteRequest(r) {
 		c.decPeakRequests()
-	} else if !c.requestState.Cancelled.CheckedRemove(r) {
-		// The request was already cancelled.
+	} else if c.requestState.Cancelled.CheckedRemove(r) {
+		// This acknowledges our cancel: the peer didn't refuse anything. Update as for the
+		// cancel itself, which couldn't while the ack was pending, so requests can be added.
+		reason = peerUpdateRequestsPeerCancelReason
+	} else {
 		return false
 	}
 	if c.isLowOnRequests() {
-		c.onNeedUpdateRequests(peerUpdateRequestsRemoteRejectReason)
+		c.onNeedUpdateRequests(reason)
 	}
 	c.decExpectedChunkReceive(r)
 	return true

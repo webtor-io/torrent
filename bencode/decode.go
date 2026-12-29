@@ -16,6 +16,10 @@ import (
 // allocation when parsing, but also leaves the window open to implement a better solution.
 const DefaultDecodeMaxStrLen = 1<<27 - 1 // ~128MiB
 
+// Maximum length in bytes of an integer decoded into a *big.Int. That's far beyond what any known
+// use of bencode needs.
+const maxBigIntLen = 1 << 10
+
 // The default maximum nesting depth of bencode dicts and lists. The decoder recurses once per
 // nesting level, so without a limit a few million levels of nesting would exhaust the goroutine
 // stack (a fatal, unrecoverable error in Go). Real-world metainfo nests only a handful of levels
@@ -52,10 +56,13 @@ func (d *Decoder) Decode(v interface{}) (err error) {
 		if r == nil {
 			return
 		}
-		_, ok := r.(runtime.Error)
-		if ok {
-			panic(r)
+		if e, ok := r.(runtime.Error); ok {
+			// An Unmarshaler can't handle the input, such as that of krpc.NodeAddr in the DHT package if
+			// it's short.
+			err = fmt.Errorf("unmarshalling: %w", e)
+			return
 		}
+		var ok bool
 		if err, ok = r.(error); !ok {
 			panic(r)
 		}
@@ -455,12 +462,7 @@ func (d *Decoder) parseDict(v reflect.Value) error {
 		// now we need to actually parse it
 		if df.Type == nil {
 			// Discard the value, there's nowhere to put it.
-			var if_ interface{}
-			if_, ok = d.parseValueInterface()
-			if if_ == nil {
-				return fmt.Errorf("error parsing value for key %q", keyValue)
-			}
-			if !ok {
+			if !d.skipValue() {
 				return fmt.Errorf("missing value for key %q", keyValue)
 			}
 			continue
@@ -517,8 +519,7 @@ func (d *Decoder) parseList(v reflect.Value) error {
 				break
 			}
 		} else {
-			_, ok := d.parseValueInterface()
-			if !ok {
+			if !d.skipValue() {
 				break
 			}
 		}
@@ -596,6 +597,20 @@ func (d *Decoder) readOneValue() bool {
 	return true
 }
 
+// Reads a value that isn't wanted. Building it as Go values would take many times its encoded size.
+// Returns false at the end of the container.
+func (d *Decoder) skipValue() bool {
+	d.buf.Reset()
+	// Integers are read into what's in the buffer.
+	defer d.buf.Reset()
+	if d.readOneValue() {
+		return true
+	}
+	// Consume the end, like parseValue.
+	d.readByte()
+	return false
+}
+
 func (d *Decoder) parseUnmarshaler(v reflect.Value) bool {
 	if !v.Type().Implements(unmarshalerType) {
 		if v.Addr().Type().Implements(unmarshalerType) {
@@ -610,6 +625,7 @@ func (d *Decoder) parseUnmarshaler(v reflect.Value) bool {
 	}
 	m := v.Interface().(Unmarshaler)
 	err := m.UnmarshalBencode(d.buf.Bytes())
+	d.buf.Reset()
 	if err != nil {
 		panic(&UnmarshalerError{v.Type(), err})
 	}
@@ -723,6 +739,13 @@ func (d *Decoder) parseIntInterface() (ret interface{}) {
 	}
 	n, err := strconv.ParseInt(d.buf.String(), 10, 64)
 	if ne, ok := err.(*strconv.NumError); ok && ne.Err == strconv.ErrRange {
+		// Converting decimal digits to a big.Int takes superlinear time, so bound the input.
+		if d.buf.Len() > maxBigIntLen {
+			panic(&SyntaxError{
+				Offset: start,
+				What:   fmt.Errorf("integer length %v exceeds limit (%v)", d.buf.Len(), maxBigIntLen),
+			})
+		}
 		i := new(big.Int)
 		_, ok := i.SetString(d.buf.String(), 10)
 		if !ok {

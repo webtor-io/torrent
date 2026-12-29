@@ -2,6 +2,8 @@ package torrent
 
 import (
 	"errors"
+	"fmt"
+	"math"
 	"net"
 
 	"github.com/RoaringBitmap/roaring"
@@ -46,6 +48,10 @@ func newRequestFromMessage(msg *pp.Message) Request {
 	}
 }
 
+func metadataPieceCount(totalSize int) int {
+	return (totalSize + (1 << 14) - 1) / (1 << 14)
+}
+
 // The size in bytes of a metadata extension piece.
 func metadataPieceSize(totalSize, piece int) int {
 	ret := totalSize - piece*(1<<14)
@@ -87,12 +93,137 @@ func torrentRequestOffset(torrentLength, pieceSize int64, r Request) (off int64)
 	return
 }
 
+// maxInfoPieces caps the number of pieces a v2 info may imply. A v2 file tree declares file
+// lengths, not a hash per piece, so without a cap a ~150-byte info can claim a petabyte-scale file
+// and make setInfo allocate for billions of pieces. v1 needs no cap: every piece costs a 20-byte
+// hash in the info itself. At 1<<20 a Torrent takes about 400 MB, while a 1 TiB torrent at 1 MiB
+// pieces or 16 TiB at 16 MiB pieces is still allowed. It is a tunable policy limit, not a protocol
+// one.
+const maxInfoPieces = 1 << 20
+
+// maxPieceLength caps the piece length so that offsets within a piece fit the 32-bit peer protocol
+// integers used for chunk arithmetic. Real torrents use far smaller pieces.
+const maxPieceLength = 1 << 30
+
+// A v2 file tree names each directory once, but every file below a directory is given a path that
+// spells it out again (metainfo.FileInfo.Path and PathUtf8, the File's path strings, and the
+// storage's paths), so a deep tree of many small files implies far more memory than its size.
+// These bound the total cost of all file paths, counted as a string header plus the name bytes for
+// each component, to a multiple of the cost of the tree's own nodes counted the same way, plus an
+// allowance so small trees pass at any depth. In a v1 info every file spells out its own path, so
+// it needs no cap. The ratio is roughly how much longer a file's directories are than its own
+// name. It is a tunable policy limit, not a protocol one.
+const (
+	fileTreePathComponentCost  = 16
+	maxFileTreePathCostPerNode = 16
+	fileTreePathCostAllowance  = 4 << 20
+)
+
+// ValidateInfo reports whether a Torrent would accept the info. Use it before relying on an info
+// from an untrusted source, such as for its number of pieces.
+func ValidateInfo(info *metainfo.Info) error {
+	return validateInfo(info)
+}
+
 func validateInfo(info *metainfo.Info) error {
+	// A negative piece length later reaches Piece.V1Length, which panics.
+	if info.PieceLength < 0 {
+		return errors.New("negative piece length")
+	}
+	// Offsets within a piece are 32-bit on the wire and in chunk arithmetic.
+	if info.PieceLength > maxPieceLength {
+		return fmt.Errorf("piece length %v exceeds %v", info.PieceLength, maxPieceLength)
+	}
+	// v1 file lengths are used for storage offsets and the piece count check below, so they must be
+	// non-negative and their sum must not overflow.
+	var v1Total int64
+	for fi := range info.UpvertedV1Files() {
+		if fi.Length < 0 {
+			return fmt.Errorf("negative file length %v", fi.Length)
+		}
+		if fi.Length > math.MaxInt64-v1Total {
+			return errors.New("total file length overflows")
+		}
+		v1Total += fi.Length
+	}
+	if info.HasV2() {
+		if err := info.FileTree.Validate(); err != nil {
+			return fmt.Errorf("bad v2 file tree: %w", err)
+		}
+		// BEP 52 requires a power-of-two piece length, and the v2 merkle hashing assumes it. This
+		// also rejects a zero piece length before anything divides by it.
+		if info.PieceLength < 1<<14 || info.PieceLength&(info.PieceLength-1) != 0 {
+			return fmt.Errorf("v2 piece length %v is not a power of two of at least 16 KiB", info.PieceLength)
+		}
+		// Count pieces in int64 with an early bound. Info.NumPieces does the same ceiling division
+		// but returns int (which overflows on 32-bit for a huge declared length) and applies no
+		// cap, so counting it here is both safer and lets us stop as soon as the bound is passed.
+		var numPieces, nodesCost, filePathsCost int64
+		var err error
+		info.FileTree.Walk(nil, func(path []string, ft *metainfo.FileTree) {
+			if err != nil {
+				return
+			}
+			nodesCost += fileTreePathComponentCost
+			if len(path) != 0 {
+				nodesCost += int64(len(path[len(path)-1]))
+			}
+			if ft.IsDir() {
+				return
+			}
+			for _, name := range path {
+				filePathsCost += fileTreePathComponentCost + int64(len(name))
+			}
+			// File lengths are non-negative (checked by FileTree.Validate above).
+			numPieces += ft.File.Length / info.PieceLength
+			if ft.File.Length%info.PieceLength != 0 {
+				numPieces++
+			}
+			if numPieces > maxInfoPieces {
+				err = fmt.Errorf("file tree implies more than %v pieces", maxInfoPieces)
+			}
+		})
+		if err != nil {
+			return err
+		}
+		if limit := fileTreePathCostAllowance + maxFileTreePathCostPerNode*nodesCost; filePathsCost > limit {
+			return fmt.Errorf("file tree paths cost %v, more than the %v allowed for a tree that costs %v",
+				filePathsCost, limit, nodesCost)
+		}
+		// A hybrid info carries both a v1 hash list and a v2 file tree. If their piece counts
+		// disagree, later code indexes the v1 hashes by the v2 count and slices out of range.
+		if info.HasV1() {
+			if int64(len(info.Pieces)/20) != numPieces {
+				return fmt.Errorf("hybrid info has %v v1 piece hashes for %v pieces", len(info.Pieces)/20, numPieces)
+			}
+			// The v1 file lengths must span the same pieces as the v2 file tree. Otherwise the last
+			// piece's v1 length (metainfo.Piece.V1Length) comes out zero or negative and panics the
+			// piece hasher.
+			if (v1Total+info.PieceLength-1)/info.PieceLength != numPieces {
+				return fmt.Errorf("hybrid info v1 file lengths span %v pieces, not %v",
+					(v1Total+info.PieceLength-1)/info.PieceLength, numPieces)
+			}
+			// The same panic if v1 ends before v2 does within the last piece.
+			var v2End int64
+			for fi := range info.UpvertedFilesIter() {
+				// Empty files are in no piece. They get the next piece's offset.
+				if fi.Length != 0 {
+					v2End = fi.TorrentOffset + fi.Length
+				}
+			}
+			if v1Total < v2End {
+				return fmt.Errorf("hybrid info v1 files end at %v, before the v2 files at %v", v1Total, v2End)
+			}
+		}
+	}
 	if len(info.Pieces)%20 != 0 {
 		return errors.New("pieces has invalid length")
 	}
 	if info.PieceLength == 0 {
-		if info.TotalLength() != 0 {
+		// A zero piece length only fits an empty torrent with no pieces. Content or piece hashes
+		// make the piece count nonzero, and hashing the last piece then reaches Piece.V1Length with
+		// a zero length, which panics.
+		if info.TotalLength() != 0 || len(info.Pieces) != 0 {
 			return errors.New("zero piece length")
 		}
 	} else if !info.HasV2() {
@@ -101,6 +232,13 @@ func validateInfo(info *metainfo.Info) error {
 		if int((info.TotalLength()+info.PieceLength-1)/info.PieceLength) != info.NumPieces() {
 			return errors.New("piece count and file lengths are at odds")
 		}
+	}
+	// Chunks are numbered through the whole torrent with a RequestIndex. If that wraps, requests for
+	// one piece are taken for another's. Half its range is 32 TiB, and leaves room for rounding ends
+	// up, as for webseed requests.
+	chunksPerPiece := (info.PieceLength + defaultChunkSize - 1) / defaultChunkSize
+	if int64(info.NumPieces())*chunksPerPiece > math.MaxInt32 {
+		return fmt.Errorf("%v pieces of length %v have too many chunks", info.NumPieces(), info.PieceLength)
 	}
 	return nil
 }

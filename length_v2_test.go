@@ -3,6 +3,8 @@ package torrent
 import (
 	"testing"
 
+	"github.com/go-quicktest/qt"
+
 	"github.com/anacrolix/torrent/metainfo"
 )
 
@@ -23,7 +25,9 @@ func v2Info() *metainfo.Info {
 func TestCacheLength_V2EndsAtLastFile(t *testing.T) {
 	tor := &Torrent{info: v2Info(), chunkSize: 4}
 	tor.cacheLength()
-	tor.pieces = make([]Piece, tor.info.NumPieces()) // the piece count comes from the pieces, as after setInfo
+	// As after setInfo.
+	tor.initFiles()
+	tor.makePieces()
 	if got := tor.length(); got != 36 {
 		t.Fatalf("length = %d, want 36 (end of the last piece-aligned file)", got)
 	}
@@ -56,5 +60,42 @@ func TestCacheLength_V1IsTheSum(t *testing.T) {
 	tor.cacheLength()
 	if got := tor.length(); got != 30 {
 		t.Fatalf("length = %d, want 30", got)
+	}
+}
+
+// The offsets between the end of a v2 file and the next piece hold no data. One of those in the
+// file's last chunk used to give that chunk, which ends before it, and Reader.available went over it
+// again and again with the client locked.
+func TestOffsetRequest_V2Padding(t *testing.T) {
+	tor := &Torrent{info: v2Info(), chunkSize: 4}
+	tor.cacheLength()
+	tor.initFiles()
+	tor.makePieces()
+	for off := range tor.length() {
+		req, ok := tor.offsetRequest(off)
+		if want := off < 10 || off >= 16; ok != want {
+			t.Errorf("offsetRequest(%d) ok = %v, want %v", off, ok, want)
+		} else if ok && (off < tor.requestOffset(req) || off >= tor.requestOffset(req)+int64(req.Length)) {
+			t.Errorf("offsetRequest(%d) = %+v, which doesn't contain it", off, req)
+		}
+	}
+}
+
+// While the last chunk of a piece is being written the piece is all dirty, but not queued for
+// hashing. In a short piece before the last one, the request index after it was taken for a clean
+// chunk, and webseed requests panicked on it.
+func TestFirstCleanChunk_V2ShortPiece(t *testing.T) {
+	tor := &Torrent{cl: &Client{}, info: v2Info(), chunkSize: 4}
+	tor._chunksPerRegularPiece = 4
+	tor.cacheLength()
+	tor.initFiles()
+	tor.makePieces()
+	for i := range tor.pieces {
+		p := tor.piece(i)
+		for ri := p.requestIndexBegin(); ri < p.requestIndexBegin()+p.numChunks(); ri++ {
+			qt.Check(t, qt.IsTrue(p.firstCleanChunk().Ok))
+			tor.dirtyChunks.Add(ri)
+		}
+		qt.Check(t, qt.IsFalse(p.firstCleanChunk().Ok), qt.Commentf("piece %v, %v chunks", i, p.numChunks()))
 	}
 }

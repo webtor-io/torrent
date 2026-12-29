@@ -1,6 +1,7 @@
 package metainfo
 
 import (
+	"fmt"
 	"iter"
 	"maps"
 	"slices"
@@ -120,16 +121,22 @@ func (ft *FileTree) upvertedFilesInner(
 				}
 			}
 		} else {
+			// Siblings share path's array, so the file needs a copy of its own. One copy does for
+			// both fields: it's clipped, so appending to either can't write into the other.
+			path := slices.Clip(slices.Clone(path))
 			yield(FileInfo{
 				Length: ft.File.Length,
-				Path:   append([]string(nil), path...),
+				Path:   path,
 				// BEP 52 requires paths be UTF-8 if possible.
-				PathUtf8:      append([]string(nil), path...),
+				PathUtf8:      path,
 				PiecesRoot:    ft.PiecesRootAsByteArray(),
 				TorrentOffset: *offset,
 			})
 			// v2 files are piece aligned. This bumps up the offset to the next piece boundary.
-			*offset += (ft.File.Length + pieceLength - 1) / pieceLength * pieceLength
+			// A malformed info can have a zero piece length.
+			if pieceLength > 0 {
+				*offset += (ft.File.Length + pieceLength - 1) / pieceLength * pieceLength
+			}
 		}
 
 	}
@@ -151,9 +158,40 @@ func (ft *FileTree) PiecesRootAsByteArray() (ret g.Option[infohash_v2.T]) {
 	}
 	n := copy(ret.Value[:], ft.File.PiecesRoot)
 	if n != 32 {
-		// Must be 32 bytes for meta version 2 and non-empty files. See BEP 52.
-		panic(n)
+		// Must be 32 bytes for meta version 2 and non-empty files. See BEP 52. A malformed info
+		// can have another length, so report it as absent.
+		return g.Option[infohash_v2.T]{}
 	}
 	ret.Ok = true
 	return
+}
+
+// Validate checks structural invariants required by BEP 52. Non-empty leaf files must have a
+// pieces root of exactly 32 bytes; empty files must not have one.
+func (ft *FileTree) Validate() error {
+	var err error
+	ft.Walk(nil, func(path []string, node *FileTree) {
+		if err != nil {
+			return
+		}
+		if node.IsDir() {
+			// A directory node with file properties would be counted as a file by NumPieces but has
+			// no real file, producing phantom pieces.
+			if node.File.Length != 0 || len(node.File.PiecesRoot) != 0 {
+				err = fmt.Errorf("directory %q has file properties", path)
+			}
+			return
+		}
+		n := len(node.File.PiecesRoot)
+		// A negative length makes the piece count negative and the merkle padding size invalid,
+		// which panics in bep52 when the pieces root is read.
+		if node.File.Length < 0 {
+			err = fmt.Errorf("file %q: negative length %d", path, node.File.Length)
+		} else if node.File.Length > 0 && n != 32 {
+			err = fmt.Errorf("file %q: pieces root length %d, expected 32", path, n)
+		} else if node.File.Length == 0 && n != 0 {
+			err = fmt.Errorf("file %q: empty file has pieces root of length %d", path, n)
+		}
+	})
+	return err
 }

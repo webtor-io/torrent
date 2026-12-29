@@ -406,3 +406,69 @@ func TestDecodeMaxStrLenUnmarshaler(t *testing.T) {
 	}
 	qt.Check(t, qt.StringContains(se.Error(), "exceeds limit"))
 }
+
+// Integers too large for int64 decode to *big.Int, which is superlinear in the number of digits,
+// so their length is bounded. Those in ignored dict keys aren't decoded.
+func TestDecodeBigIntLengthLimit(t *testing.T) {
+	atLimit := "i" + strings.Repeat("9", maxBigIntLen) + "e"
+	var v interface{}
+	qt.Assert(t, qt.IsNil(Unmarshal([]byte(atLimit), &v)))
+	qt.Check(t, qt.Equals(v.(*big.Int).String(), atLimit[1:len(atLimit)-1]))
+	overLimit := "i" + strings.Repeat("9", maxBigIntLen+1) + "e"
+	var se *SyntaxError
+	qt.Assert(t, qt.ErrorAs(Unmarshal([]byte(overLimit), &v), &se))
+	qt.Check(t, qt.StringContains(se.Error(), "exceeds limit"))
+	var s struct {
+		A int `bencode:"a"`
+	}
+	qt.Assert(t, qt.IsNil(Unmarshal([]byte("d1:b"+overLimit+"e"), &s)))
+}
+
+// Values with nowhere to go used to be built as Go values first, at over 200 bytes of memory per
+// byte of input.
+func TestDecodeIgnoredValuesCost(t *testing.T) {
+	junk := "l" + strings.Repeat("d0:lee", 1<<16) + "e"
+	for name, tc := range map[string]struct {
+		input string
+		into  any
+	}{
+		"dict key":   {"d1:ai7e1:b" + junk + "1:ci8ee", new(struct{ A, C int })},
+		"array tail": {"li7e" + junk + "i8ee", new([1]int)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// A failure in the benchmark isn't one of the test.
+			qt.Assert(t, qt.IsNil(Unmarshal([]byte(tc.input), tc.into)))
+			res := testing.Benchmark(func(b *testing.B) {
+				b.ReportAllocs()
+				for range b.N {
+					qt.Assert(b, qt.IsNil(Unmarshal([]byte(tc.input), tc.into)))
+				}
+			})
+			perByte := float64(res.AllocedBytesPerOp()) / float64(len(tc.input))
+			qt.Check(t, qt.IsTrue(perByte < 10), qt.Commentf("%.1f bytes per input byte", perByte))
+		})
+	}
+	var s struct {
+		A int `bencode:"a"`
+		C int `bencode:"c"`
+	}
+	qt.Assert(t, qt.IsNil(Unmarshal([]byte("d1:ai7e1:bld1:xi1eee1:ci8ee"), &s)))
+	qt.Check(t, qt.Equals(s.A, 7))
+	qt.Check(t, qt.Equals(s.C, 8))
+	// What comes after isn't affected.
+	var arrays struct {
+		A [2]int `bencode:"a"`
+		B int    `bencode:"b"`
+	}
+	d := NewDecoder(strings.NewReader("d1:ali1ei2ee1:bi5ee" + "d1:ali1ei2ei3ee1:bi6e1:xi7ee" + "i9e"))
+	qt.Assert(t, qt.IsNil(d.Decode(&arrays)))
+	qt.Check(t, qt.Equals(arrays.B, 5))
+	qt.Assert(t, qt.IsNil(d.Decode(&arrays)))
+	qt.Check(t, qt.Equals(arrays.B, 6))
+	var i int
+	qt.Assert(t, qt.IsNil(d.Decode(&i)))
+	qt.Check(t, qt.Equals(i, 9))
+	// What's skipped still has to be bencode.
+	qt.Check(t, qt.IsNotNil(Unmarshal([]byte("d1:bld1:xe1:ci8ee"), &s)))
+	qt.Check(t, qt.IsNotNil(Unmarshal([]byte("d1:be"), &s)))
+}

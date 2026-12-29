@@ -149,6 +149,10 @@ type FilePieceState struct {
 func (f *File) State() (ret []FilePieceState) {
 	f.t.cl.rLock()
 	defer f.t.cl.rUnlock()
+	if f.length == 0 {
+		// An empty torrent can have a zero piece length.
+		return
+	}
 	pieceSize := int64(f.t.usualPieceSize())
 	off := f.offset % pieceSize
 	remaining := f.length

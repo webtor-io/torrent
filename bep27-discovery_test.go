@@ -443,12 +443,14 @@ func TestPrivateTorrentIgnoresUtHolepunch(t *testing.T) {
 			qt.Check(t, qt.Equals(bep27BufferedLen(sender) > senderLen, sent))
 			qt.Check(t, qt.Equals(bep27BufferedLen(target) > targetLen, sent))
 
-			// Connect: a public torrent dials the address it names.
+			// Connect: a public torrent dials the address it names. Only a local peer can name a
+			// local one.
+			local := addHolepunchPeer(netip.MustParseAddrPort("127.0.0.2:6881"))
 			dialed := "127.0.0.1:1"
 			qt.Assert(t, qt.IsNil(tt.handleReceivedUtHolepunchMsg(utHolepunch.Msg{
 				MsgType:  utHolepunch.Connect,
 				AddrPort: netip.MustParseAddrPort(dialed),
-			}, sender)))
+			}, local)))
 			qt.Check(t, qt.Equals(tt.connectingToPeerAddr(dialed), sent))
 
 			// A dial that failed: a public torrent asks its peers to relay a rendezvous.

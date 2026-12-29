@@ -293,6 +293,7 @@ func (p *Piece) VerifyDataContext(ctx context.Context) error {
 	locker := p.t.cl.locker()
 	locker.Lock()
 	if p.t.closed.IsSet() {
+		locker.Unlock()
 		return errTorrentClosed
 	}
 	target, err := p.t.queuePieceCheck(p.index)
@@ -419,15 +420,10 @@ func (p *Piece) requestIndexBegin() RequestIndex {
 	return p.t.pieceRequestIndexBegin(p.index)
 }
 
-// The maximum end request index for the piece. Some of the requests might not be valid, it's for
-// cleaning up arrays and bitmaps in broad strokes.
+// The end request index for the piece. In v2 a file can end in a short piece anywhere in the torrent,
+// and the indexes from there to the next piece are for no chunk.
 func (p *Piece) requestIndexMaxEnd() RequestIndex {
-	new := min(p.t.pieceRequestIndexBegin(p.index+1), p.t.maxEndRequest())
-	if false {
-		old := p.t.pieceRequestIndexBegin(p.index + 1)
-		panicif.NotEq(new, old)
-	}
-	return new
+	return p.requestIndexBegin() + p.numChunks()
 }
 
 func (p *Piece) availability() int {
@@ -451,6 +447,9 @@ func (p *Piece) setV2Hash(v2h [32]byte) {
 	if !oldV2Hash.Ok && p.hash == nil {
 		p.t.updatePieceCompletion(p.index)
 		p.t.queueInitialPieceCheck(p.index)
+		// Without a hash the piece was pending but not up for requests.
+		p.t.updatePiecePriority(p.index, "Piece.setV2Hash")
+		p.t.updatePeerRequestsForPiece(p.index, "Piece.setV2Hash")
 	}
 }
 
@@ -480,11 +479,15 @@ func (p *Piece) obtainHashV2() (hash [32]byte, err error) {
 		hash = p.mustGetOnlyFile().piecesRoot.Unwrap()
 		return
 	}
-	storage := p.Storage()
-	if c := storage.Completion(); c.Ok && !c.Complete {
+	// The hash goes to peers, so only derive it from data we'd also serve them in blocks. Storage
+	// for a piece we don't have, including one of unknown completion, can hold anything that was
+	// already at the file's path, and nothing has checked it. Check before touching storage:
+	// some storage asserts completion is known.
+	if !p.t.pieceComplete(p.index) {
 		err = errors.New("piece incomplete")
 		return
 	}
+	storage := p.Storage()
 
 	h := merkle.NewHash()
 	if _, err = storage.WriteTo(h); err != nil {

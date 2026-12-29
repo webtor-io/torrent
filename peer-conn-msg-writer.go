@@ -64,6 +64,8 @@ type peerConnMsgWriter struct {
 
 	mu        sync.Mutex
 	writeCond chansync.BroadcastCond
+	// Broadcast when the write buffer is handed off to be written, leaving an empty one.
+	writeBufferTaken chansync.BroadcastCond
 	// Pointer so we can swap with the "front buffer".
 	writeBuffer *peerConnMsgWriterBuffer
 
@@ -84,6 +86,10 @@ func (cn *peerConnMsgWriter) run(keepAliveTimeout time.Duration) {
 		if cn.closed.IsSet() {
 			return
 		}
+		// Install the wakeup channel before filling the buffer, so a
+		// Broadcast that lands during fillWriteBuffer closes a channel the
+		// select below observes, instead of being dropped. See #1070.
+		writeCond := cn.writeCond.Signaled()
 		cn.fillWriteBuffer()
 		keepAlive := cn.keepAlive()
 		cn.mu.Lock()
@@ -92,8 +98,14 @@ func (cn *peerConnMsgWriter) run(keepAliveTimeout time.Duration) {
 			torrent.Add("written keepalives", 1)
 		}
 		if cn.writeBuffer.Len() == 0 {
-			writeCond := cn.writeCond.Signaled()
 			cn.mu.Unlock()
+			// Wake at the keepalive deadline. If it has already passed (a keepalive wasn't wanted
+			// above), poll again in a full interval.
+			wait := keepAliveTimeout - time.Since(lastWrite)
+			if wait <= 0 {
+				wait = keepAliveTimeout
+			}
+			keepAliveTimer.Reset(wait)
 			select {
 			case <-cn.closed.Done():
 			case <-writeCond:
@@ -103,6 +115,7 @@ func (cn *peerConnMsgWriter) run(keepAliveTimeout time.Duration) {
 		}
 		// Flip the buffers.
 		frontBuf, cn.writeBuffer = cn.writeBuffer, frontBuf
+		cn.writeBufferTaken.Broadcast()
 		cn.mu.Unlock()
 		if frontBuf.Len() == 0 {
 			panic("expected non-empty front buffer")
@@ -136,7 +149,6 @@ func (cn *peerConnMsgWriter) run(keepAliveTimeout time.Duration) {
 		cn.mu.Unlock()
 		frontBuf.pieceDataBytes = 0
 		lastWrite = time.Now()
-		keepAliveTimer.Reset(keepAliveTimeout)
 	}
 }
 
@@ -165,4 +177,16 @@ func (cn *peerConnMsgWriter) write(msg pp.Message) bool {
 
 func (cn *peerConnMsgWriter) writeBufferFull() bool {
 	return cn.writeBuffer.Len() >= writeBufferHighWaterLen
+}
+
+// Returns whether the write buffer holds more than maxReadLoopWriteBufferLen, and a channel that is
+// closed when the buffer is next handed off to be written.
+func (cn *peerConnMsgWriter) readLoopShouldWait() (bool, <-chan struct{}) {
+	cn.mu.Lock()
+	defer cn.mu.Unlock()
+	if cn.writeBuffer == nil {
+		// The writer was never set up, as in some tests.
+		return false, nil
+	}
+	return cn.writeBuffer.Len() > maxReadLoopWriteBufferLen, cn.writeBufferTaken.Signaled()
 }

@@ -35,8 +35,10 @@ func TestRefreshCompletionFromStorage(t *testing.T) {
 	td := t.TempDir()
 	cs := storage.NewFile(td)
 	defer cs.Close()
-	tt := cl.newTorrent(metainfo.Hash{1}, cs)
+	tt := cl.newTorrent(testutil.GreetingMetaInfo().HashInfoBytes(), cs)
 	mi := testutil.GreetingMetaInfo()
+	// It could mark the piece incomplete at any time.
+	tt.initialPieceCheckDisabled = true
 	require.NoError(t, tt.SetInfoBytes(mi.InfoBytes))
 
 	p := tt.Piece(0)

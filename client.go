@@ -8,7 +8,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
-	"expvar"
 	"fmt"
 	"io"
 	"log/slog"
@@ -511,6 +510,14 @@ func (cl *Client) NewAnacrolixDhtServer(conn net.PacketConn) (s *dht.Server, err
 	if f := cl.config.ConfigureAnacrolixDhtServer; f != nil {
 		f(&cfg)
 	}
+	onQuery := cfg.OnQuery
+	cfg.OnQuery = func(query *krpc.Msg, source net.Addr) (propagate bool) {
+		// The server expects that these have arguments.
+		if query.A == nil && (query.Q == "announce_peer" || query.Q == "put") {
+			return false
+		}
+		return onQuery == nil || onQuery(query, source)
+	}
 	s, err = dht.NewServer(&cfg)
 	if err == nil {
 		go s.TableMaintainer()
@@ -542,10 +549,14 @@ func (cl *Client) Close() (errs []error) {
 	panicif.NotZero(len(cl.torrents))
 	panicif.NotZero(len(cl.torrentsByShortHash))
 	cl.clearPortMappings()
-	for i := range cl.onClose {
-		cl.onClose[len(cl.onClose)-1-i]()
-	}
+	onClose := cl.onClose
 	cl.unlock()
+	// Not with the client locked: closing a uTP socket waits for go-libutp's mutex, and go-libutp can
+	// hold that while it waits for us in firewallCallback. The mutex is shared by every Client in the
+	// process.
+	for i := range onClose {
+		onClose[len(onClose)-1-i]()
+	}
 	cl.event.Broadcast()
 	closeGroup.Wait() // defer is LIFO. We want to Wait() after cl.unlock()
 	return
@@ -1094,7 +1105,8 @@ func (cl *Client) receiveHandshakes(c *PeerConn) (t *Torrent, err error) {
 	return
 }
 
-var successfulPeerWireProtocolHandshakePeerReservedBytes expvar.Map
+// Keyed by the peer's reserved bytes, which it can choose freely.
+var successfulPeerWireProtocolHandshakePeerReservedBytes boundedExpvarMap
 
 func init() {
 	torrent.Set(
@@ -1107,8 +1119,8 @@ func (cl *Client) connBtHandshake(ctx context.Context, c *PeerConn, ih *metainfo
 	if err != nil {
 		return
 	}
-	successfulPeerWireProtocolHandshakePeerReservedBytes.Add(
-		hex.EncodeToString(res.PeerExtensionBits[:]), 1)
+	successfulPeerWireProtocolHandshakePeerReservedBytes.addSafeKey(
+		hex.EncodeToString(res.PeerExtensionBits[:]))
 	ret = res.Hash
 	c.PeerExtensionBytes = res.PeerExtensionBits
 	c.PeerID = res.PeerID
@@ -1263,12 +1275,19 @@ func (pc *PeerConn) sendInitialMessages() {
 			ExtendedID: pp.HandshakeExtendedID,
 			ExtendedPayload: func() []byte {
 				msg := pp.ExtendedHandshakeMessage{
-					V:            cl.config.ExtendedHandshakeClientVersion,
-					Reqq:         localClientReqq,
-					YourIp:       pp.CompactIp(pc.remoteIp()),
-					Encryption:   cl.config.HeaderObfuscationPolicy.Preferred || !cl.config.HeaderObfuscationPolicy.RequirePreferred,
-					Port:         cl.incomingPeerPort(),
-					MetadataSize: t.metadataSize(),
+					V:          cl.config.ExtendedHandshakeClientVersion,
+					Reqq:       localClientReqq,
+					YourIp:     pp.CompactIp(pc.remoteIp()),
+					Encryption: cl.config.HeaderObfuscationPolicy.Preferred || !cl.config.HeaderObfuscationPolicy.RequirePreferred,
+					Port:       cl.incomingPeerPort(),
+					// What we have from other peers without the info is only a guess. Peers would
+					// count it as another claim.
+					MetadataSize: func() int {
+						if !t.haveInfo() {
+							return 0
+						}
+						return t.metadataSize()
+					}(),
 					// TODO: We can figure these out specific to the socket used.
 					Ipv4: pp.CompactIp(cl.config.PublicIp4.To4()),
 					Ipv6: cl.config.PublicIp6.To16(),
@@ -1320,28 +1339,31 @@ func (cl *Client) gotMetadataExtensionMsg(payload []byte, t *Torrent, c *PeerCon
 		return fmt.Errorf("error unmarshalling bencode: %s", err)
 	}
 	piece := d.Piece
+	if piece < 0 {
+		return fmt.Errorf("bad metadata piece index %d", piece)
+	}
 	switch d.Type {
 	case pp.DataMetadataExtensionMsgType:
 		c.modifyRelevantConnStats(add(1, func(cs *ConnStats) *Count { return &cs.MetadataChunksRead }))
 		if !c.requestedMetadataPiece(piece) {
-			return fmt.Errorf("got unexpected piece %d", piece)
+			// We may have asked twice, see setPeerMetadataSize.
+			return nil
 		}
 		c.metadataRequests[piece] = false
 		begin := len(payload) - d.PieceSize()
 		if begin < 0 || begin >= len(payload) {
 			return fmt.Errorf("data has bad offset in payload: %d", begin)
 		}
-		t.saveMetadataPiece(piece, payload[begin:])
-		c.lastUsefulChunkReceived = time.Now()
-		err = t.maybeCompleteMetadata()
-		if err != nil {
-			// Log this at the Torrent-level, as we don't partition metadata by Peer yet, so we
-			// don't know who to blame. TODO: Also errors can be returned here that aren't related
-			// to verifying metadata, which should be fixed. This should be tagged with metadata, so
-			// log consumers can filter for this message.
-			t.logger.WithDefaultLevel(log.Warning).Printf("error completing metadata: %v", err)
+		if err = c.setPeerMetadataSize(d.TotalSize); err != nil {
+			return err
 		}
-		return err
+		c.lastUsefulChunkReceived = time.Now()
+		if err = t.gotMetadataPiece(c, piece, payload[begin:]); err != nil {
+			return err
+		}
+		c.sentMetadata = true
+		c.retryMetadataRequests()
+		return nil
 	case pp.RequestMetadataExtensionMsgType:
 		if !t.haveMetadataPiece(piece) {
 			c.write(t.newMetadataExtensionMessage(c, pp.RejectMetadataExtensionMsgType, d.Piece, nil))
@@ -1352,6 +1374,10 @@ func (cl *Client) gotMetadataExtensionMsg(payload []byte, t *Torrent, c *PeerCon
 		c.write(t.newMetadataExtensionMessage(c, pp.DataMetadataExtensionMsgType, piece, t.metadataBytes[start:start+t.metadataPieceSize(piece)]))
 		return nil
 	case pp.RejectMetadataExtensionMsgType:
+		if c.requestedMetadataPiece(piece) {
+			c.metadataRequests[piece] = false
+			c.retryMetadataRequests()
+		}
 		return nil
 	default:
 		return errors.New("unknown msg_type value")
@@ -1380,7 +1406,7 @@ func (cl *Client) badPeerIPPort(ip net.IP, port int) bool {
 	if !ok {
 		panic(ip)
 	}
-	if _, ok := cl.badPeerIPs[ipAddr]; ok {
+	if _, ok := cl.badPeerIPs[ipAddr.Unmap()]; ok {
 		return true
 	}
 	return false
@@ -1426,9 +1452,6 @@ func (cl *Client) newTorrentOpt(opts AddTorrentOpts) (t *Torrent) {
 		storageOpener:       storageClient,
 		maxEstablishedConns: cl.config.EstablishedConnsPerTorrent,
 
-		metadataChanged: sync.Cond{
-			L: cl.locker(),
-		},
 		gotMetainfoC: make(chan struct{}),
 
 		ignoreUnverifiedPieceCompletion: opts.IgnoreUnverifiedPieceCompletion,
@@ -1557,6 +1580,11 @@ type AddTorrentOpts struct {
 // Add or merge a torrent spec. Returns new if the torrent wasn't already in the client. See also
 // Torrent.MergeSpec.
 func (cl *Client) AddTorrentSpec(spec *TorrentSpec) (t *Torrent, new bool, err error) {
+	if spec.InfoHash.IsZero() {
+		// AddTorrentOpt would panic. Upstream takes them since #1090.
+		err = errors.New("v2-only torrents can only be added by their short infohash")
+		return
+	}
 	t, new = cl.AddTorrentOpt(spec.AddTorrentOpts)
 	modSpec := *spec
 	// ChunkSize was already applied by adding a new Torrent, and MergeSpec disallows changing it.
@@ -1702,12 +1730,15 @@ func (cl *Client) AddDhtNodes(nodes []string) {
 }
 
 func (cl *Client) banPeerIP(ip net.IP) {
-	// We can't take this from string, because it will lose netip's v4on6. net.ParseIP parses v4
-	// addresses directly to v4on6, which doesn't compare equal with v4.
 	ipAddr, ok := netip.AddrFromSlice(ip)
-	panicif.False(ok)
+	if !ok {
+		cl.slogger.Warn("can't ban peer with unknown ip", "ip", ip)
+		return
+	}
 	g.MakeMapIfNil(&cl.badPeerIPs)
-	cl.badPeerIPs[ipAddr] = struct{}{}
+	// net.ParseIP returns v4 addresses as v4on6, which netip doesn't compare equal with v4. Store the
+	// unmapped address, so the ban applies to both forms.
+	cl.badPeerIPs[ipAddr.Unmap()] = struct{}{}
 	for t := range cl.torrents {
 		t.iterPeers(func(p *Peer) {
 			if p.remoteIp().Equal(ip) {

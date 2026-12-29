@@ -7,9 +7,12 @@ import (
 	"testing"
 	"time"
 
+	g "github.com/anacrolix/generics"
+	"github.com/go-quicktest/qt"
 	"github.com/stretchr/testify/require"
 
 	"github.com/anacrolix/torrent/internal/testutil"
+	"github.com/anacrolix/torrent/metainfo"
 )
 
 func TestReaderReadContext(t *testing.T) {
@@ -86,4 +89,46 @@ func TestReaderCancelledReadIsNotAStorageFailure(t *testing.T) {
 			t.Fatalf("cancelled read went through storage-failure recovery: %q", m)
 		}
 	}
+}
+
+// Closing a reader only updates the pieces it covered. The result must be the same as updating all
+// of them.
+func TestReaderCloseUpdatesPiecePriorities(t *testing.T) {
+	cl := newTestingClient(t)
+	const pieceLength = 1 << 14
+	tt := cl.newTorrentForTesting()
+	tt.initialPieceCheckDisabled = true
+	qt.Assert(t, qt.IsNil(tt.setInfoUnlocked(&metainfo.Info{
+		Name:        "x",
+		PieceLength: pieceLength,
+		Length:      100 * pieceLength,
+		Pieces:      make([]byte, 100*metainfo.HashSize),
+	})))
+	cl.lock()
+	for i := range tt.numPieces() {
+		tt.setPieceCompletion(i, g.Some(false))
+	}
+	cl.unlock()
+	newReader := func(piece int64) Reader {
+		r := tt.NewReader().(*reader)
+		r.SetReadahead(10 * pieceLength)
+		cl.lock()
+		defer cl.unlock()
+		// As while a Read waits for data.
+		r.reading = true
+		r.pos = piece * pieceLength
+		r.posChanged()
+		return r
+	}
+	readers := []Reader{newReader(10), newReader(15), newReader(60)}
+	qt.Assert(t, qt.Equals(tt._pendingPieces.GetCardinality(), 25))
+	for _, r := range readers {
+		qt.Assert(t, qt.IsNil(r.Close()))
+		cl.lock()
+		got := tt._pendingPieces.Clone()
+		tt.updateAllPiecePriorities("test")
+		qt.Check(t, qt.IsTrue(got.Equals(&tt._pendingPieces)))
+		cl.unlock()
+	}
+	qt.Check(t, qt.IsTrue(tt._pendingPieces.IsEmpty()))
 }

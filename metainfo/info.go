@@ -130,7 +130,7 @@ func (info *Info) GeneratePieces(open func(fi FileInfo) (io.ReadCloser, error)) 
 }
 
 func (info *Info) TotalLength() (ret int64) {
-	for _, fi := range info.UpvertedFiles() {
+	for fi := range info.UpvertedFilesIter() {
 		ret += fi.Length
 	}
 	return
@@ -138,6 +138,10 @@ func (info *Info) TotalLength() (ret int64) {
 
 func (info *Info) NumPieces() (num int) {
 	if info.HasV2() {
+		// A malformed info can have a zero piece length.
+		if info.PieceLength <= 0 {
+			return 0
+		}
 		info.FileTree.Walk(nil, func(path []string, ft *FileTree) {
 			num += int((ft.File.Length + info.PieceLength - 1) / info.PieceLength)
 		})
